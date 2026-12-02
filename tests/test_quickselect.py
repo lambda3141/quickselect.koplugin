@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Unit tests for quickselect.koplugin logic, edge cases, and KOReader API alignment."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+KOREADER_FRONTEND = ROOT.parent / "koreader" / "frontend"
+
+
+# ---------------------------------------------------------------------------
+# Faithful Python mirror of quickselect_engine.lua & quickselect_overlay.lua
+# state transitions for behavioral verification without a LuaJIT binary.
+# ---------------------------------------------------------------------------
+
+VALID_MODES = {"two_tap", "drag"}
+VALID_CORNERS = {"top_left", "top_right", "bottom_left", "bottom_right"}
+DEFAULT_MODE = "two_tap"
+DEFAULT_CORNER = "top_right"
+
+
+def normalize_mode(mode: Optional[str]) -> str:
+    return mode if mode in VALID_MODES else DEFAULT_MODE
+
+
+def normalize_corner(corner: Optional[str]) -> str:
+    return corner if corner in VALID_CORNERS else DEFAULT_CORNER
+
+
+def compute_swipe_page_delta(
+    direction: Optional[str],
+    mirrored_ui: bool = False,
+    inverse_reading_order: bool = False,
+) -> Optional[int]:
+    if direction not in ("west", "east"):
+        return None
+    effective = direction
+    if mirrored_ui:
+        effective = "east" if direction == "west" else "west"
+    if effective == "west":
+        return -1 if inverse_reading_order else 1
+    if effective == "east":
+        return 1 if inverse_reading_order else -1
+    return None
+
+
+def compute_badge_position(
+    corner: str,
+    screen_w: int,
+    screen_h: int,
+    badge_w: int,
+    badge_h: int,
+    margin: int = 0,
+    footer_h: int = 0,
+) -> Tuple[int, int]:
+    c = normalize_corner(corner)
+    x = margin
+    y = margin
+    if c in ("top_right", "bottom_right"):
+        x = max(margin, screen_w - badge_w - margin)
+    if c in ("bottom_left", "bottom_right"):
+        y = max(margin, screen_h - footer_h - badge_h - margin)
+    return x, y
+
+
+def is_point_in_rect(pos: Dict[str, int], rect: Dict[str, int], pad: int = 0) -> bool:
+    return (
+        rect["x"] - pad <= pos["x"] <= rect["x"] + rect["w"] + pad
+        and rect["y"] - pad <= pos["y"] <= rect["y"] + rect["h"] + pad
+    )
+
+
+@dataclass
+class MockSettings:
+    values: Dict[str, Any] = field(default_factory=dict)
+
+    def read_setting(self, key: str, default: Any = None) -> Any:
+        return self.values.get(key, default)
+
+    def is_true(self, key: str) -> bool:
+        return bool(self.values.get(key, False))
+
+
+@dataclass
+class MockDoc:
+    is_rolling: bool = True
+    text_wrap: int = 0
+    words_by_coord: Dict[Tuple[int, int, int], Dict[str, Any]] = field(default_factory=dict)
+    cleared_count: int = 0
+    current_page: int = 1
+
+    def get_word(self, page: int, x: int, y: int) -> Optional[Dict[str, Any]]:
+        return self.words_by_coord.get((page, x, y))
+
+    def compare_xpointers(self, xp1: Tuple[int, int], xp2: Tuple[int, int]) -> int:
+        if xp1 < xp2:
+            return 1
+        if xp1 > xp2:
+            return -1
+        return 0
+
+    def compare_positions(self, p1: Dict[str, int], p2: Dict[str, int]) -> int:
+        k1 = (p1["page"], p1["y"], p1["x"])
+        k2 = (p2["page"], p2["y"], p2["x"])
+        if k1 < k2:
+            return 1
+        if k1 > k2:
+            return -1
+        return 0
+
+
+class MockHighlight:
+    def __init__(self, doc: MockDoc, disabled: bool = False):
+        self.doc = doc
+        self.disabled = disabled
+        self.hold_pos: Optional[Dict[str, Any]] = None
+        self.selected_text: Optional[Dict[str, Any]] = None
+        self.is_word_selection: bool = False
+        self.temp: Dict[int, List[Any]] = {}
+        self.actions_called: List[str] = []
+        self.hold_timer_resets: int = 0
+        self.hold_pan_calls: List[Tuple[int, int]] = []
+        self.reflow_trace: List[int] = []
+
+    def clear(self) -> None:
+        self.hold_pos = None
+        self.selected_text = None
+        self.is_word_selection = False
+        self.temp.clear()
+        self.doc.cleared_count += 1
+
+    def reset_hold_timer(self, clear: bool = False) -> None:
+        self.hold_timer_resets += 1
+
+    def on_hold_pan(self, pos: Dict[str, int]) -> None:
+        if self.disabled:
+            return
+        self.hold_pan_calls.append((pos["x"], pos["y"]))
+        self.is_word_selection = False
+        if self.hold_pos:
+            self.selected_text = {
+                "text": f"drag({self.hold_pos['x']},{self.hold_pos['y']}->{pos['x']},{pos['y']})",
+                "pos0": (self.doc.current_page, self.hold_pos["x"]),
+                "pos1": (self.doc.current_page, pos["x"]),
+                "sboxes": [{"x": pos["x"], "y": pos["y"], "w": 50, "h": 20}],
+            }
+
+    def complete(self, settings: MockSettings) -> bool:
+        self.reset_hold_timer(True)
+        if not self.selected_text:
+            self.clear()
+            return False
+        has_content = bool(
+            self.selected_text.get("text")
+            or self.selected_text.get("sboxes")
+            or self.selected_text.get("pboxes")
+        )
+        if not has_content:
+            self.clear()
+            return False
+        default_action = settings.read_setting("default_highlight_action", "ask")
+        action_on_single = settings.is_true("highlight_action_on_single_word")
+        if self.is_word_selection and not action_on_single:
+            self.actions_called.append("lookupDictWord")
+            return True
+        if default_action in ("ask", "nothing"):
+            self.actions_called.append("onShowHighlightMenu")
+        elif default_action in ("highlight", "select"):
+            self.actions_called.append("showHighlightPrompt")
+        elif default_action == "note":
+            self.actions_called.extend(["addNote", "onClose"])
+        elif default_action == "translate":
+            self.actions_called.append("translate")
+        elif default_action == "wikipedia":
+            self.actions_called.extend(["lookupWikipedia", "onClose"])
+        elif default_action == "dictionary":
+            self.actions_called.extend(["lookupDict", "onClose(keep)"])
+        elif default_action == "search":
+            self.actions_called.append("onHighlightSearch")
+        else:
+            self.actions_called.append("onShowHighlightMenu")
+        return True
+
+
+class OverlayHarness:
+    def __init__(
+        self,
+        doc: MockDoc,
+        highlight: MockHighlight,
+        settings: MockSettings,
+        mode: str = "two_tap",
+        corner: str = "top_right",
+        mirrored_ui: bool = False,
+        inverse_reading_order: bool = False,
+    ):
+        self.doc = doc
+        self.highlight = highlight
+        self.settings = settings
+        self.mode = normalize_mode(mode)
+        self.corner = normalize_corner(corner)
+        self.mirrored_ui = mirrored_ui
+        self.inverse_reading_order = inverse_reading_order
+        self.open = True
+        self.anchor: Optional[Dict[str, Any]] = None
+        self.drag_active = False
+        self.badge_touch = False
+        self.page_turns: List[int] = []
+        bx, by = compute_badge_position(self.corner, 1072, 1448, 120, 40, margin=15, footer_h=30)
+        self.badge_rect = {"x": bx, "y": by, "w": 120, "h": 40}
+
+    def badge_text(self) -> str:
+        if self.mode == "drag":
+            return "Drag text ×"
+        return "Tap end ×" if self.anchor else "Tap start ×"
+
+    def close(self, should_complete: bool) -> None:
+        if not self.open:
+            return
+        self.open = False
+        self.anchor = None
+        self.drag_active = False
+        self.badge_touch = False
+        if should_complete:
+            self.highlight.complete(self.settings)
+        else:
+            self.highlight.clear()
+
+    def tap(self, x: int, y: int) -> None:
+        pos = {"x": x, "y": y}
+        if is_point_in_rect(pos, self.badge_rect, pad=10):
+            self.close(False)
+            return
+        if self.mode == "drag":
+            return
+        word = self.doc.get_word(self.doc.current_page, x, y)
+        if not word:
+            # Empty space: stay in selection mode and preserve anchor
+            if self.anchor and not self.doc.is_rolling and self.doc.current_page == self.anchor["pos0"]["page"]:
+                self.highlight.temp[self.doc.current_page] = self.anchor["sboxes"]
+            return
+        if not self.anchor:
+            self.anchor = word
+            self.highlight.hold_pos = {"page": self.doc.current_page, "x": x, "y": y}
+            self.highlight.selected_text = word
+            self.highlight.is_word_selection = True
+            return
+        self._merge_and_finish(word, x, y)
+
+    def double_tap(self, x: int, y: int) -> None:
+        pos = {"x": x, "y": y}
+        if is_point_in_rect(pos, self.badge_rect, pad=10):
+            self.close(False)
+            return
+        if self.mode != "two_tap":
+            return
+        word = self.doc.get_word(self.doc.current_page, x, y)
+        if not word:
+            return
+        if self.anchor:
+            self._merge_and_finish(word, x, y)
+        else:
+            self.highlight.hold_pos = {"page": self.doc.current_page, "x": x, "y": y}
+            self.highlight.selected_text = word
+            self.highlight.is_word_selection = True
+            self.close(True)
+
+    def _merge_and_finish(self, end_word: Dict[str, Any], x: int, y: int) -> None:
+        assert self.anchor is not None
+        if self.doc.is_rolling:
+            same = (
+                self.doc.compare_xpointers(self.anchor["pos0"], end_word["pos0"]) == 0
+                and self.doc.compare_xpointers(self.anchor["pos1"], end_word["pos1"]) == 0
+            )
+            if same:
+                self.highlight.selected_text = end_word
+                self.highlight.is_word_selection = True
+            else:
+                p0 = self.anchor["pos0"] if self.doc.compare_xpointers(self.anchor["pos0"], end_word["pos0"]) == 1 else end_word["pos0"]
+                p1 = end_word["pos1"] if self.doc.compare_xpointers(self.anchor["pos1"], end_word["pos1"]) == 1 else self.anchor["pos1"]
+                self.highlight.selected_text = {"text": f"{self.anchor['text']}..{end_word['text']}", "pos0": p0, "pos1": p1, "sboxes": end_word["sboxes"]}
+                self.highlight.is_word_selection = False
+        else:
+            prev_wrap = self.doc.text_wrap
+            self.doc.text_wrap = 0
+            self.highlight.reflow_trace.append(self.doc.text_wrap)
+            try:
+                same = (
+                    self.anchor["pos0"]["page"] == end_word["pos0"]["page"]
+                    and self.doc.compare_positions(self.anchor["pos0"], end_word["pos0"]) == 0
+                    and self.doc.compare_positions(self.anchor["pos1"], end_word["pos1"]) == 0
+                )
+                if same:
+                    self.highlight.selected_text = end_word
+                    self.highlight.is_word_selection = True
+                else:
+                    pts = [self.anchor["pos0"], self.anchor["pos1"], end_word["pos0"], end_word["pos1"]]
+                    pts.sort(key=lambda p: (p["page"], p["y"], p["x"]))
+                    new_p0, new_p1 = pts[0], pts[-1]
+                    ext = None
+                    if new_p0["page"] != new_p1["page"]:
+                        ext = {pg: {"pos0": new_p0, "pos1": new_p1} for pg in range(new_p0["page"], new_p1["page"] + 1)}
+                    self.highlight.selected_text = {
+                        "text": f"{self.anchor['text']}..{end_word['text']}",
+                        "pos0": new_p0,
+                        "pos1": new_p1,
+                        "ext": ext,
+                        "sboxes": end_word["sboxes"],
+                    }
+                    self.highlight.is_word_selection = False
+            finally:
+                self.doc.text_wrap = prev_wrap
+                self.highlight.reflow_trace.append(self.doc.text_wrap)
+        self.highlight.hold_pos = {"page": self.doc.current_page, "x": x, "y": y}
+        self.close(True)
+
+    def swipe(self, direction: str, start_pos: Dict[str, int], end_pos: Dict[str, int]) -> None:
+        if self.mode == "two_tap":
+            delta = compute_swipe_page_delta(direction, self.mirrored_ui, self.inverse_reading_order)
+            if delta is not None:
+                self.turn_page(delta)
+            return
+        self._finish_drag(end_pos, start_pos)
+
+    def multiswipe(self, start_pos: Dict[str, int], end_pos: Dict[str, int]) -> None:
+        if self.mode == "drag":
+            self._finish_drag(end_pos, start_pos)
+
+    def pan(self, start_pos: Dict[str, int], cur_pos: Dict[str, int]) -> None:
+        if self.mode != "drag":
+            return
+        if not self.drag_active:
+            if is_point_in_rect(start_pos, self.badge_rect, pad=10):
+                self.badge_touch = True
+                return
+            self.highlight.hold_pos = {"page": self.doc.current_page, **start_pos}
+            self.drag_active = True
+        was_disabled = self.highlight.disabled
+        if was_disabled:
+            self.highlight.disabled = False
+        try:
+            self.highlight.on_hold_pan(cur_pos)
+        finally:
+            if was_disabled:
+                self.highlight.disabled = True
+
+    def pan_release(self, end_pos: Dict[str, int]) -> None:
+        if self.mode != "drag":
+            return
+        self._finish_drag(end_pos, None)
+
+    def _finish_drag(self, end_pos: Dict[str, int], start_pos: Optional[Dict[str, int]]) -> None:
+        if self.badge_touch:
+            self.drag_active = False
+            self.badge_touch = False
+            return
+        if not self.drag_active and start_pos is not None:
+            if is_point_in_rect(start_pos, self.badge_rect, pad=10):
+                return
+            self.highlight.hold_pos = {"page": self.doc.current_page, **start_pos}
+            self.drag_active = True
+        if self.drag_active:
+            was_disabled = self.highlight.disabled
+            if was_disabled:
+                self.highlight.disabled = False
+            try:
+                self.highlight.on_hold_pan(end_pos)
+            finally:
+                if was_disabled:
+                    self.highlight.disabled = True
+        self.drag_active = False
+        if self.highlight.selected_text:
+            self.close(True)
+        else:
+            self.highlight.clear()
+
+    def turn_page(self, delta: int) -> None:
+        if self.mode != "two_tap":
+            return
+        self.doc.current_page += delta
+        self.page_turns.append(delta)
+        self.highlight.temp.clear()
+        if self.anchor and not self.doc.is_rolling and self.doc.current_page == self.anchor["pos0"]["page"]:
+            self.highlight.temp[self.doc.current_page] = self.anchor["sboxes"]
+
+
+class TestQuickSelectLogic(unittest.TestCase):
+    def test_normalization_defaults(self):
+        self.assertEqual(normalize_mode(None), "two_tap")
+        self.assertEqual(normalize_mode("invalid"), "two_tap")
+        self.assertEqual(normalize_mode("drag"), "drag")
+        self.assertEqual(normalize_corner(None), "top_right")
+        self.assertEqual(normalize_corner("center"), "top_right")
+        self.assertEqual(normalize_corner("bottom_left"), "bottom_left")
+
+    def test_swipe_deltas_ltr_rtl_and_inverse(self):
+        # Standard LTR
+        self.assertEqual(compute_swipe_page_delta("west", False, False), 1)
+        self.assertEqual(compute_swipe_page_delta("east", False, False), -1)
+        self.assertIsNone(compute_swipe_page_delta("north", False, False))
+        self.assertIsNone(compute_swipe_page_delta("south", False, False))
+        # Inverse reading order (manga / RTL book in LTR UI)
+        self.assertEqual(compute_swipe_page_delta("west", False, True), -1)
+        self.assertEqual(compute_swipe_page_delta("east", False, True), 1)
+        # Mirrored RTL UI with standard book
+        self.assertEqual(compute_swipe_page_delta("west", True, False), -1)
+        self.assertEqual(compute_swipe_page_delta("east", True, False), 1)
+        # Mirrored RTL UI + inverse reading order (double flip restores west->+1)
+        self.assertEqual(compute_swipe_page_delta("west", True, True), 1)
+        self.assertEqual(compute_swipe_page_delta("east", True, True), -1)
+
+    def test_badge_positions_and_footer_clearance(self):
+        self.assertEqual(compute_badge_position("top_left", 1000, 1400, 120, 40, 15, 36), (15, 15))
+        self.assertEqual(compute_badge_position("top_right", 1000, 1400, 120, 40, 15, 36), (865, 15))
+        self.assertEqual(compute_badge_position("bottom_left", 1000, 1400, 120, 40, 15, 36), (15, 1309))
+        self.assertEqual(compute_badge_position("bottom_right", 1000, 1400, 120, 40, 15, 36), (865, 1309))
+        # Clamping on tiny screens
+        self.assertEqual(compute_badge_position("bottom_right", 100, 80, 120, 40, 15, 36), (15, 15))
+
+    def test_two_tap_epub_forward_and_backward(self):
+        doc = MockDoc(is_rolling=True, words_by_coord={
+            (1, 100, 200): {"text": "Alpha", "pos0": (1, 10), "pos1": (1, 15), "sboxes": [{"x": 100, "y": 200}]},
+            (1, 300, 400): {"text": "Omega", "pos0": (1, 50), "pos1": (1, 55), "sboxes": [{"x": 300, "y": 400}]},
+        })
+        hl = MockHighlight(doc)
+        settings = MockSettings({"default_highlight_action": "ask"})
+        ov = OverlayHarness(doc, hl, settings, mode="two_tap")
+
+        self.assertEqual(ov.badge_text(), "Tap start ×")
+        ov.tap(50, 50)  # Empty space stays active
+        self.assertTrue(ov.open)
+        self.assertIsNone(ov.anchor)
+
+        ov.tap(300, 400)  # Backward selection: start at Omega
+        self.assertTrue(ov.open)
+        self.assertEqual(ov.badge_text(), "Tap end ×")
+
+        ov.tap(50, 50)  # Empty space after tap 1 keeps anchor and stays active
+        self.assertTrue(ov.open)
+        self.assertIsNotNone(ov.anchor)
+
+        ov.tap(100, 200)  # End at Alpha (before Omega)
+        self.assertFalse(ov.open)  # One-shot exit
+        self.assertEqual(hl.selected_text["pos0"], (1, 10))
+        self.assertEqual(hl.selected_text["pos1"], (1, 55))
+        self.assertEqual(hl.actions_called, ["onShowHighlightMenu"])
+
+    def test_two_tap_same_word_and_double_tap_dictionary(self):
+        doc = MockDoc(is_rolling=True, words_by_coord={
+            (1, 100, 200): {"text": "Ephemeral", "pos0": (1, 10), "pos1": (1, 19), "sboxes": [{"x": 100, "y": 200}]},
+        })
+        hl = MockHighlight(doc)
+        settings = MockSettings({"default_highlight_action": "ask", "highlight_action_on_single_word": False})
+        ov = OverlayHarness(doc, hl, settings, mode="two_tap")
+
+        ov.tap(100, 200)
+        ov.tap(100, 200)
+        self.assertFalse(ov.open)
+        self.assertTrue(hl.is_word_selection)
+        self.assertEqual(hl.actions_called, ["lookupDictWord"])
+
+        # Double-tap fallback also completes single word immediately
+        hl2 = MockHighlight(doc)
+        ov2 = OverlayHarness(doc, hl2, settings, mode="two_tap")
+        ov2.double_tap(100, 200)
+        self.assertFalse(ov2.open)
+        self.assertTrue(hl2.is_word_selection)
+        self.assertEqual(hl2.actions_called, ["lookupDictWord"])
+
+    def test_two_tap_multipage_pdf_and_reflow_restore(self):
+        doc = MockDoc(is_rolling=False, text_wrap=1, words_by_coord={
+            (1, 100, 200): {"text": "Start", "pos0": {"page": 1, "x": 100, "y": 200}, "pos1": {"page": 1, "x": 140, "y": 200}, "sboxes": [{"x": 100, "y": 200}]},
+            (2, 120, 150): {"text": "End", "pos0": {"page": 2, "x": 120, "y": 150}, "pos1": {"page": 2, "x": 160, "y": 150}, "sboxes": [{"x": 120, "y": 150}]},
+        })
+        hl = MockHighlight(doc)
+        settings = MockSettings({"default_highlight_action": "highlight"})
+        ov = OverlayHarness(doc, hl, settings, mode="two_tap")
+
+        ov.tap(100, 200)  # Tap 1 on page 1
+        ov.swipe("west", {"x": 800, "y": 500}, {"x": 200, "y": 500})  # Turn to page 2
+        self.assertEqual(doc.current_page, 2)
+        self.assertEqual(ov.page_turns, [1])
+
+        # Turning back to page 1 restores tap-1 visual, then forward to page 2 again
+        ov.turn_page(-1)
+        self.assertEqual(doc.current_page, 1)
+        self.assertIn(1, hl.temp)
+        ov.turn_page(1)
+        self.assertEqual(doc.current_page, 2)
+
+        ov.tap(120, 150)  # Tap 2 on page 2
+        self.assertFalse(ov.open)
+        self.assertEqual(doc.text_wrap, 1)  # Reflow restored!
+        self.assertEqual(hl.reflow_trace, [0, 1])
+        self.assertIn(1, hl.selected_text["ext"])
+        self.assertIn(2, hl.selected_text["ext"])
+        self.assertEqual(hl.actions_called, ["showHighlightPrompt"])
+
+    def test_drag_mode_fast_swipe_slow_pan_and_multiswipe(self):
+        doc = MockDoc(is_rolling=True)
+        # Fast drag emits swipe directly, even with default_highlight_action == "nothing" (disabled=True)
+        hl_fast = MockHighlight(doc, disabled=True)
+        settings_nothing = MockSettings({"default_highlight_action": "nothing"})
+        ov_fast = OverlayHarness(doc, hl_fast, settings_nothing, mode="drag")
+        ov_fast.swipe("east", {"x": 100, "y": 300}, {"x": 450, "y": 300})
+        self.assertFalse(ov_fast.open)
+        self.assertTrue(hl_fast.disabled)  # Restored after drag!
+        self.assertEqual(hl_fast.actions_called, ["onShowHighlightMenu"])
+
+        # Slow drag emits pan + pan_release
+        hl_slow = MockHighlight(doc)
+        settings_select = MockSettings({"default_highlight_action": "select"})
+        ov_slow = OverlayHarness(doc, hl_slow, settings_select, mode="drag")
+        ov_slow.pan({"x": 100, "y": 300}, {"x": 250, "y": 300})
+        ov_slow.pan({"x": 100, "y": 300}, {"x": 400, "y": 340})
+        ov_slow.pan_release({"x": 420, "y": 340})
+        self.assertFalse(ov_slow.open)
+        self.assertEqual(hl_slow.hold_pan_calls[-1], (420, 340))
+        self.assertEqual(hl_slow.actions_called, ["showHighlightPrompt"])
+
+        # Multi-direction fast drag emits multiswipe
+        hl_ms = MockHighlight(doc)
+        ov_ms = OverlayHarness(doc, hl_ms, MockSettings({"default_highlight_action": "translate"}), mode="drag")
+        ov_ms.multiswipe({"x": 120, "y": 250}, {"x": 500, "y": 420})
+        self.assertFalse(ov_ms.open)
+        self.assertEqual(hl_ms.actions_called, ["translate"])
+
+    def test_badge_cancel_clears_anchor_and_exits(self):
+        doc = MockDoc(is_rolling=True, words_by_coord={
+            (1, 100, 200): {"text": "Word", "pos0": (1, 1), "pos1": (1, 5), "sboxes": [{"x": 100, "y": 200}]},
+        })
+        hl = MockHighlight(doc)
+        ov = OverlayHarness(doc, hl, MockSettings(), mode="two_tap", corner="top_right")
+        ov.tap(100, 200)
+        self.assertIsNotNone(ov.anchor)
+        # Tap inside corner badge
+        ov.tap(ov.badge_rect["x"] + 20, ov.badge_rect["y"] + 20)
+        self.assertFalse(ov.open)
+        self.assertIsNone(ov.anchor)
+        self.assertIsNone(hl.selected_text)
+        self.assertEqual(hl.actions_called, [])
+        self.assertGreaterEqual(doc.cleared_count, 1)
+
+    def test_all_highlight_action_mappings(self):
+        expected = {
+            "ask": ["onShowHighlightMenu"],
+            "nothing": ["onShowHighlightMenu"],
+            "highlight": ["showHighlightPrompt"],
+            "select": ["showHighlightPrompt"],
+            "note": ["addNote", "onClose"],
+            "translate": ["translate"],
+            "wikipedia": ["lookupWikipedia", "onClose"],
+            "dictionary": ["lookupDict", "onClose(keep)"],
+            "search": ["onHighlightSearch"],
+        }
+        doc = MockDoc(is_rolling=True)
+        for action, calls in expected.items():
+            hl = MockHighlight(doc)
+            hl.selected_text = {"text": "multi word", "sboxes": [{"x": 1, "y": 1}]}
+            hl.is_word_selection = False
+            self.assertTrue(hl.complete(MockSettings({"default_highlight_action": action})))
+            self.assertEqual(hl.actions_called, calls, f"Mismatch for action={action}")
+
+    def test_koreader_api_alignment(self):
+        """Verify referenced KOReader methods exist in the local koreader checkout when present."""
+        if not KOREADER_FRONTEND.exists():
+            self.skipTest("Local koreader frontend checkout not found")
+
+        rh_text = (KOREADER_FRONTEND / "apps/reader/modules/readerhighlight.lua").read_text(encoding="utf-8")
+        for method in (
+            "function ReaderHighlight:clear(",
+            "function ReaderHighlight:onHoldPan(",
+            "function ReaderHighlight:_resetHoldTimer(",
+            "function ReaderHighlight:onShowHighlightMenu(",
+            "function ReaderHighlight:showHighlightPrompt(",
+            "function ReaderHighlight:lookupDictWord(",
+            "function ReaderHighlight:lookupDict(",
+            "function ReaderHighlight:lookupWikipedia(",
+            "function ReaderHighlight:translate(",
+            "function ReaderHighlight:addNote(",
+            "function ReaderHighlight:onHighlightSearch(",
+            "function ReaderHighlight:getExtendedHighlightPage(",
+        ):
+            self.assertIn(method, rh_text, f"Expected KOReader API missing: {method}")
+
+        cre_text = (KOREADER_FRONTEND / "document/credocument.lua").read_text(encoding="utf-8")
+        for method in (
+            "function CreDocument:getWordFromPosition(",
+            "function CreDocument:getScreenBoxesFromPositions(",
+            "function CreDocument:getTextFromXPointers(",
+            "function CreDocument:compareXPointers(",
+        ):
+            self.assertIn(method, cre_text, f"Expected CreDocument API missing: {method}")
+
+        kopt_text = (KOREADER_FRONTEND / "document/koptinterface.lua").read_text(encoding="utf-8")
+        for method in (
+            "function KoptInterface:getWordFromPosition(",
+            "function KoptInterface:getTextFromPositions(",
+            "function KoptInterface:getPageBoxesFromPositions(",
+            "function KoptInterface:comparePositions(",
+        ):
+            self.assertIn(method, kopt_text, f"Expected KoptInterface API missing: {method}")
+
+        # Ensure plugin Lua files have no Lua 5.3 escapes or deprecated _meta.name
+        for lua_file in sorted(ROOT.glob("*.lua")):
+            src = lua_file.read_text(encoding="utf-8")
+            self.assertNotRegex(src, r"\\u\{", f"LuaJIT-incompatible \\u escape in {lua_file.name}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

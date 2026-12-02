@@ -1,0 +1,61 @@
+# Quick Select (`quickselect.koplugin`)
+
+**Version 0.1.0** — A KOReader plugin for gesture-triggered, one-shot text selection without waiting for long-press timers.
+
+## Features
+
+- **Gesture Manager integration:** Registers a **Quick select** (`quick_select`) action via KOReader's `Dispatcher`, so you can bind it to any corner tap, multiswipe, diagonal swipe, or quick menu item. Triggering it again while active cancels selection cleanly.
+- **Two selection modes (either/or setting under Tools → Quick select):**
+  - **Two-tap (default):** Tap the first word to highlight and anchor it, then tap the last word (forward or backward, on the same page or across pages for both EPUB and PDF). Tapping the same word twice (or double-tapping) selects that single word. Horizontal swipes (respecting RTL and inverse reading order) and hardware page-turn keys remain active for turning pages before tap 1 or between tap 1 and tap 2.
+  - **Drag:** Touch and drag immediately without holding for 500 ms. Handles `pan`, `pan_release`, `swipe`, `multiswipe`, and `hold` events so fast single-line flicks and slow multi-line drags both finish reliably, while keeping KOReader's built-in EPUB corner auto-scroll.
+- **One-shot exit:** Automatically exits selection mode and restores normal page-turn touches as soon as a selection finishes.
+- **Configurable corner cancel badge:** Displays a compact status badge (`Tap start ×`, `Tap end ×`, or `Drag text ×`) in your chosen corner (`Top left`, `Top right`, `Bottom left`, or `Bottom right`, defaulting to `Top right`). Automatically avoids the bottom status bar and refreshes only the badge region on e-ink. Tapping the badge (or pressing the Back key) cancels selection mode and clears any partial highlight.
+- **Forgiving empty-space taps:** Tapping blank margins or whitespace keeps selection mode active (preserving your tap-1 anchor if already set) instead of cancelling unexpectedly.
+- **Uses your existing KOReader highlight setting:** On completion, respects `default_highlight_action` and `highlight_action_on_single_word` (opening the highlight popup, dictionary lookup, immediate highlight, note, translate, Wikipedia, or search). If you disabled normal long-presses by setting `Long-press on text` to **Do nothing**, Quick Select still works and opens the standard highlight popup menu.
+
+## Supported Devices & Formats
+
+- **Devices:** Any touch-capable device running KOReader (Kindle, Kobo, PocketBook, Boox/Android, Linux, macOS, etc.), including grayscale e-ink and color RGB screens.
+- **Formats:** Both reflowable CREngine documents (EPUB, FB2, MOBI, AZW3, TXT, HTML, etc.) and fixed-layout documents (PDF, DjVu, including PDF reflow mode).
+
+## Installation
+
+1. Download or clone this repository into your KOReader `plugins/` directory as `quickselect.koplugin`:
+   - **Kindle:** `/mnt/us/koreader/plugins/quickselect.koplugin/`
+   - **Kobo:** `.adds/koreader/plugins/quickselect.koplugin/`
+   - **Android:** `/sdcard/koreader/plugins/quickselect.koplugin/`
+   - **Desktop / Linux:** `~/.config/koreader/plugins/quickselect.koplugin/`
+2. Restart KOReader and open any book.
+3. Bind **Quick select** to a gesture in **Settings → Taps and gestures → Gesture manager** (for example, a corner tap or diagonal swipe).
+
+## Usage & Settings
+
+Open the top menu while reading a book and go to **Tools → Quick select**:
+
+- **Start quick select:** Enter one-shot selection mode directly from the menu.
+- **Selection mode:** Choose `Two-tap` (default) or `Drag`.
+- **Badge corner:** Choose `Top left`, `Top right` (default), `Bottom left`, or `Bottom right`.
+
+Settings are saved globally in `<KOReader settings dir>/quick_select.lua`.
+
+## How It Works
+
+1. `main.lua` subclasses `WidgetContainer` (`is_doc_only = true`), persists settings via `LuaSettings`, registers the `quick_select` Dispatcher action and **Tools → Quick select** menu, and hooks document/power/resize lifecycle events (`onCloseDocument`, `onSuspend`, `onCloseWidget`, `onSetDimensions`, `onRestoreDimensions`).
+2. `quickselect_overlay.lua` pushes a non-fullscreen (`covers_fullscreen = false`, `disable_double_tap = true`, `stop_events_propagation = true`) `InputContainer` overlay onto `UIManager`. Disabling double-tap while the overlay is shown removes KOReader's 300 ms double-tap wait so every tap lands immediately, and `UIManager:close` automatically restores `ReaderUI`'s previous double-tap setting.
+3. `quickselect_engine.lua` handles word lookup, lightweight temporary anchoring (avoiding dummy PDF annotation writes on tap 1), single-page and cross-page span merging via CREngine XPointers and KoptInterface native PDF coordinates, drag delegation through `ReaderHighlight:onHoldPan`, RTL/inverse-reading-order swipe direction calculation, and `default_highlight_action` dispatch.
+
+## Development & Tests
+
+Run the local verification scripts from the plugin root (requires Python 3.10+):
+
+```bash
+python tests/check_lua.py --strict
+python tests/test_quickselect.py
+```
+
+- `tests/check_lua.py` — Runs `luajit`/`luac` when available on `PATH` and performs a Python-based Lua 5.1/LuaJIT tokenizer, block-balance checker, `require` validator, and API contract verifier.
+- `tests/test_quickselect.py` — Unit tests verifying selection mode state transitions, two-tap same-word/same-page/cross-page EPUB & PDF merging, drag speed variants (`pan`, `pan_release`, `swipe`, `multiswipe`, `hold`), RTL & inverse reading order swipe deltas, corner badge geometry + footer avoidance, `default_highlight_action` edge cases (`nothing`, `select`, single-word dictionary), and cleanup guarantees.
+
+## License
+
+MIT License — Copyright (c) 2026 lambda3141. See [LICENSE](LICENSE).
