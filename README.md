@@ -1,6 +1,12 @@
 # Quick Select (`quickselect.koplugin`)
 
-**Version 0.1.0** — A KOReader plugin for gesture-triggered, one-shot text selection without waiting for long-press timers.
+Version 0.1.0
+
+Selecting a long paragraph or a passage that crosses a page break in KOReader is clunky. You either have to long-press and drag across sluggish e-ink refreshes, or sit through two separate long-press timers in Select mode.
+
+Quick Select gets rid of the long-press. Trigger it with a gesture (a corner tap, a swipe or whatever you bind in Gesture Manager), then tap the first word and tap the last word. You can still swipe or use page-turn keys to flip pages in between, and once you're done it drops you right back into normal reading.
+
+If you'd rather drag, there's a drag mode in the plugin settings that lets you highlight immediately without holding down first.
 
 ## Features
 
