@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Lua and unit tests
+        run: |
+          python3 tests/check_lua.py --strict
+          python3 tests/test_quickselect.py
+
+      - name: Package quickselect.koplugin.zip
+        run: |
+          rm -rf build quickselect.koplugin.zip
+          mkdir -p build/quickselect.koplugin
+          cp _meta.lua main.lua quickselect_engine.lua quickselect_overlay.lua README.md LICENSE build/quickselect.koplugin/
+          (cd build && zip -r ../quickselect.koplugin.zip quickselect.koplugin)
+          unzip -l quickselect.koplugin.zip
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          match = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
+          notes = match.group(1).strip() if match else f"Release {tag}."
+          pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(notes)
+          EOF
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: quickselect.koplugin.zip
+          body_path: release_notes.md
+          generate_release_notes: false

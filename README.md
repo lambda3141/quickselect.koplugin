@@ -20,7 +20,7 @@
 
 ## Installation
 
-1. Download or clone this repository into your KOReader `plugins/` directory as `quickselect.koplugin`:
+1. Download `quickselect.koplugin.zip` from the [Releases](../../releases) page (or clone this repository) and extract `quickselect.koplugin` into your KOReader `plugins/` directory:
    - **Kindle:** `/mnt/us/koreader/plugins/quickselect.koplugin/`
    - **Kobo:** `.adds/koreader/plugins/quickselect.koplugin/`
    - **Android:** `/sdcard/koreader/plugins/quickselect.koplugin/`
