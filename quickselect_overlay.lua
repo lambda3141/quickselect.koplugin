@@ -277,6 +277,15 @@ function QuickSelectOverlay:finishAndClose(should_complete)
     UIManager:close(self, "ui", close_region)
 
     if should_complete and highlight then
+        if Device:hasEinkScreen() and Engine.hasSelectionContent(highlight.selected_text) then
+            -- Flush the merged selection highlight and badge removal to the e-ink
+            -- controller before opening the highlight popup or action so the EPDC
+            -- does not merge or optimize out the selection highlight behind the dialog.
+            UIManager:setDirty(highlight.dialog, "ui")
+            UIManager:forceRePaint()
+            UIManager:waitForVSync()
+            UIManager:yieldToEPDC()
+        end
         Engine.completeSelection(highlight, G_reader_settings)
     elseif highlight then
         highlight:clear()

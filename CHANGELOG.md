@@ -2,6 +2,11 @@
 
 All notable changes to `quickselect.koplugin` are documented in this file.
 
+## [0.1.1] - 2026-12-03
+
+### Fixed
+- **E-ink selection highlight visibility on completion**: Flush the merged selection highlight and badge removal to the e-ink display (`UIManager:forceRePaint()`, `UIManager:waitForVSync()`, and `UIManager:yieldToEPDC()`) before opening the highlight dialog or completion action. Fixes Kindle e-ink controllers optimizing out the full selection highlight when the second tap and highlight popup previously ran in the same refresh cycle.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

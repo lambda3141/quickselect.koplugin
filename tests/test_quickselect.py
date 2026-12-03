@@ -610,6 +610,19 @@ class TestQuickSelectLogic(unittest.TestCase):
             src = lua_file.read_text(encoding="utf-8")
             self.assertNotRegex(src, r"\\u\{", f"LuaJIT-incompatible \\u escape in {lua_file.name}")
 
+    def test_eink_flush_precedes_complete_selection(self):
+        """Verify overlay flushes selection to e-ink EPDC before opening highlight dialog."""
+        overlay_src = (ROOT / "quickselect_overlay.lua").read_text(encoding="utf-8")
+        close_idx = overlay_src.index('UIManager:close(self, "ui", close_region)')
+        repaint_idx = overlay_src.index("UIManager:forceRePaint()")
+        vsync_idx = overlay_src.index("UIManager:waitForVSync()")
+        yield_idx = overlay_src.index("UIManager:yieldToEPDC()")
+        complete_idx = overlay_src.index("Engine.completeSelection(highlight, G_reader_settings)")
+        self.assertLess(close_idx, repaint_idx)
+        self.assertLess(repaint_idx, vsync_idx)
+        self.assertLess(vsync_idx, yield_idx)
+        self.assertLess(yield_idx, complete_idx)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

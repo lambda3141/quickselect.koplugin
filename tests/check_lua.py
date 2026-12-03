@@ -371,6 +371,10 @@ def check_contracts(root: Path) -> List[str]:
             "onClose",
             "onSetDimensions",
             "updateTouchZonesOnScreenResize",
+            "Device:hasEinkScreen()",
+            "UIManager:forceRePaint()",
+            "UIManager:waitForVSync()",
+            "UIManager:yieldToEPDC()",
         ]
         for snippet in required_overlay:
             if snippet not in overlay_text:
