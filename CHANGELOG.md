@@ -2,7 +2,7 @@
 
 All notable changes to `quickselect.koplugin` are documented in this file.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-14
 
 ### Fixed
 - **Scrolling between taps in scroll mode**: In two-tap mode, vertical pans and swipes are now handed to KOReader's reader, so EPUB scroll mode and PDF continuous mode can scroll between tap 1 and tap 2. Before, pans were swallowed and only page-turn keys could move the view.
