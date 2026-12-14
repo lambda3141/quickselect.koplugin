@@ -6,6 +6,7 @@ local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local Notification = require("ui/widget/notification")
 local Size = require("ui/size")
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
@@ -177,12 +178,6 @@ function QuickSelectOverlay:setupTouchZones()
             handler = function(ges) return self:onTap(ges) end,
         },
         {
-            id = "quickselect_double_tap",
-            ges = "double_tap",
-            screen_zone = full_screen,
-            handler = function(ges) return self:onDoubleTap(ges) end,
-        },
-        {
             id = "quickselect_pan",
             ges = "pan",
             rate = pan_rate,
@@ -248,14 +243,28 @@ function QuickSelectOverlay:registerKeyEvents()
     end
 end
 
+--- The reader module that turns pages and scrolls: ReaderRolling for
+--- reflowable documents, ReaderPaging for PDF/DjVu.
+function QuickSelectOverlay:getPager()
+    if not self.ui then
+        return nil
+    end
+    return self.ui.rolling or self.ui.paging
+end
+
+--- Redraw the tap-1 anchor after the view has moved.
+function QuickSelectOverlay:restoreAnchor()
+    if self.anchor and self.ui and self.ui.highlight then
+        Engine.restoreAnchorVisual(self.ui.highlight, self.anchor)
+    end
+end
+
 function QuickSelectOverlay:onTurnPage(diff)
     if self.mode ~= "two_tap" or not self.ui or not diff then
         return true
     end
     self.ui:handleEvent(Event:new("GotoViewRel", diff))
-    if self.anchor and self.ui.highlight then
-        Engine.restoreAnchorVisual(self.ui.highlight, self.anchor)
-    end
+    self:restoreAnchor()
     return true
 end
 
@@ -371,54 +380,38 @@ function QuickSelectOverlay:onTap(ges)
     end
 
     -- Second tap: merge span between anchor and end word (or single word if same word).
+    -- (A quick double tap arrives here as two taps on the same word: disable_double_tap
+    -- means KOReader never emits double_tap while the overlay is shown.)
     local merged = Engine.mergeTwoTapSelection(highlight, self.anchor, sel, page_pos, link)
     if not merged then
         Engine.restoreAnchorVisual(highlight, self.anchor)
+        self:notifyMergeFailed()
         return true
     end
     self:finishAndClose(true)
     return true
 end
 
-function QuickSelectOverlay:onDoubleTap(ges)
-    if not ges or not ges.pos then
-        return true
-    end
-    if self:isOnBadge(ges.pos) then
-        return self:onCancel()
-    end
-    if self.mode ~= "two_tap" then
-        return true
-    end
-    local highlight = self.ui and self.ui.highlight
-    if not highlight then
-        return self:onCancel()
-    end
-
-    local sel, page_pos, link = Engine.selectWordAtScreenPos(highlight, ges.pos, ges)
-    if not sel then
-        if self.anchor then
-            Engine.restoreAnchorVisual(highlight, self.anchor)
-        end
-        return true
-    end
-
-    if self.anchor then
-        local merged = Engine.mergeTwoTapSelection(highlight, self.anchor, sel, page_pos, link)
-        if not merged then
-            Engine.restoreAnchorVisual(highlight, self.anchor)
-            return true
-        end
+--- Tell the user why tap 2 did nothing, instead of silently staying on "Tap end".
+function QuickSelectOverlay:notifyMergeFailed()
+    local text
+    if self.ui and self.ui.paging then
+        text = _("Couldn't select up to this word. A page in between may have no text layer.")
     else
-        Engine.applyWordVisual(highlight, sel, page_pos, link)
+        text = _("Couldn't select up to this word.")
     end
-    self:finishAndClose(true)
-    return true
+    UIManager:show(Notification:new{ text = text })
 end
 
 function QuickSelectOverlay:onPan(ges)
     if self.mode ~= "drag" then
-        -- Swallow pans in two-tap mode so the underlying reader does not scroll.
+        -- Two-tap mode: let the reader handle vertical pans, so scroll mode (EPUB)
+        -- and continuous mode (PDF) can still scroll between tap 1 and tap 2.
+        -- In page mode, the reader ignores these pans.
+        local pager = self:getPager()
+        if ges and pager and pager.onPan then
+            pager:onPan(nil, ges)
+        end
         return true
     end
     if not ges or not ges.pos then
@@ -491,6 +484,11 @@ end
 
 function QuickSelectOverlay:onPanRelease(ges)
     if self.mode ~= "drag" then
+        -- Two-tap mode: let the reader finish (and apply) any scroll the pans started.
+        local pager = self:getPager()
+        if pager and pager.onPanRelease then
+            pager:onPanRelease(nil, ges)
+        end
         return true
     end
     return self:finishDrag(ges and ges.pos or nil, nil, ges)
@@ -501,11 +499,12 @@ function QuickSelectOverlay:onSwipe(ges)
         return true
     end
     if self.mode == "two_tap" then
-        local mirrored = BD.mirroredUILayout()
-        local inverse = self.view and self.view.inverse_reading_order or false
-        local diff = Engine.computeSwipePageDelta(ges.direction, mirrored, inverse)
-        if diff then
-            return self:onTurnPage(diff)
+        -- Hand the swipe to the reader, so page turns follow every KOReader setting
+        -- (RTL UI, inverse reading order, "disable swipe page turns") and a swipe
+        -- that ends a scroll-mode pan is settled the way the reader expects.
+        local pager = self:getPager()
+        if pager and pager.onSwipe and pager:onSwipe(nil, ges) then
+            self:restoreAnchor()
         end
         return true
     end
@@ -521,6 +520,12 @@ function QuickSelectOverlay:onMultiswipe(ges)
     if self.mode == "drag" then
         -- Fast multi-direction drags (e.g. right then down across lines) emit multiswipe.
         return self:finishDrag(ges.end_pos or ges.pos, ges.pos, ges)
+    end
+    -- Two-tap mode: a pan that turned into a multiswipe gets no pan_release,
+    -- so settle any scroll the reader had started (as ReaderRolling:onSwipe does).
+    local pager = self:getPager()
+    if pager and pager.onPanRelease then
+        pager:onPanRelease()
     end
     return true
 end

@@ -104,7 +104,8 @@ function QuickSelect:onQuickSelectStart()
         return false
     end
 
-    -- Re-triggering the gesture while already active cancels selection cleanly.
+    -- A second start while active cancels selection cleanly. (Touch gestures can't
+    -- get here: the overlay captures them all. Use the badge or Back to cancel.)
     if self.overlay then
         self:cancelSelection()
         return true

@@ -355,7 +355,6 @@ def check_contracts(root: Path) -> List[str]:
             "disable_double_tap = true",
             "stop_events_propagation = true",
             'ges = "tap"',
-            'ges = "double_tap"',
             'ges = "pan"',
             'ges = "pan_release"',
             'ges = "swipe"',
@@ -367,6 +366,10 @@ def check_contracts(root: Path) -> List[str]:
             "Device.input.group.PgBack",
             "Device.input.group.Back",
             'Event:new("GotoViewRel"',
+            "pager:onSwipe(nil, ges)",
+            "pager:onPan(nil, ges)",
+            "pager:onPanRelease(",
+            "Notification:new",
             "onSuspend",
             "onClose",
             "onSetDimensions",
@@ -386,7 +389,6 @@ def check_contracts(root: Path) -> List[str]:
     if engine_path.exists():
         engine_text = engine_path.read_text(encoding="utf-8")
         required_engine = [
-            "computeSwipePageDelta",
             "computeBadgePosition",
             "withHighlightEnabled",
             "withNativePdfCoords",
