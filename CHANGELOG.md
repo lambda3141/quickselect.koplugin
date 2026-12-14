@@ -2,6 +2,21 @@
 
 All notable changes to `quickselect.koplugin` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Scrolling between taps in scroll mode**: In two-tap mode, vertical pans and swipes are now handed to KOReader's reader, so EPUB scroll mode and PDF continuous mode can scroll between tap 1 and tap 2. Before, pans were swallowed and only page-turn keys could move the view.
+- **Swipe page turns follow every reader setting**: Two-tap swipes now go through `ReaderRolling`/`ReaderPaging:onSwipe` instead of a re-implemented direction calculation, so "disable swipe page turns" and the reader's pan/swipe bookkeeping are respected.
+- **Silent failure on tap 2**: When the end word can't be merged (for example a PDF page in between has no text layer), a notice now explains it instead of nothing happening.
+- **Single-word highlight action**: With "highlight action on single word" enabled, the selection is no longer flagged as a single word when the highlight action runs, matching `ReaderHighlight:onHoldRelease`.
+
+### Changed
+- README no longer claims that repeating the trigger gesture cancels: the overlay captures all touches, so cancel with the badge or Back.
+- Release workflow fails if the pushed tag doesn't match the version in `_meta.lua`.
+
+### Removed
+- Unreachable `double_tap` handler (double tap is disabled while the overlay is shown; a quick double tap arrives as two taps), `Engine.computeSwipePageDelta` and the unused `Engine.flipDirectionIfMirrored`.
+
 ## [0.1.1] - 2026-12-03
 
 ### Fixed

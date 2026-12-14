@@ -32,23 +32,6 @@ def normalize_corner(corner: Optional[str]) -> str:
     return corner if corner in VALID_CORNERS else DEFAULT_CORNER
 
 
-def compute_swipe_page_delta(
-    direction: Optional[str],
-    mirrored_ui: bool = False,
-    inverse_reading_order: bool = False,
-) -> Optional[int]:
-    if direction not in ("west", "east"):
-        return None
-    effective = direction
-    if mirrored_ui:
-        effective = "east" if direction == "west" else "west"
-    if effective == "west":
-        return -1 if inverse_reading_order else 1
-    if effective == "east":
-        return 1 if inverse_reading_order else -1
-    return None
-
-
 def compute_badge_position(
     corner: str,
     screen_w: int,
@@ -93,6 +76,7 @@ class MockDoc:
     words_by_coord: Dict[Tuple[int, int, int], Dict[str, Any]] = field(default_factory=dict)
     cleared_count: int = 0
     current_page: int = 1
+    pages_without_text: set = field(default_factory=set)
 
     def get_word(self, page: int, x: int, y: int) -> Optional[Dict[str, Any]]:
         return self.words_by_coord.get((page, x, y))
@@ -112,6 +96,63 @@ class MockDoc:
         if k1 > k2:
             return -1
         return 0
+
+
+class MockPager:
+    """Mirror of ReaderRolling/ReaderPaging onSwipe, onPan and onPanRelease.
+
+    In two-tap mode the overlay hands swipes and pans to these reader methods
+    instead of computing page turns itself.
+    """
+
+    def __init__(
+        self,
+        doc: MockDoc,
+        settings: MockSettings,
+        mirrored_ui: bool = False,
+        inverse_reading_order: bool = False,
+        scroll_mode: bool = False,
+    ):
+        self.doc = doc
+        self.settings = settings
+        self.mirrored_ui = mirrored_ui
+        self.inverse_reading_order = inverse_reading_order
+        self.scroll_mode = scroll_mode
+        self.scroll_offset = 0
+        self.pan_started = False
+        self.pan_has_scrolled = False
+
+    def on_swipe(self, direction: str) -> bool:
+        if self.pan_has_scrolled:
+            # A pan that scrolled and ended fast: settle it, no page turn.
+            self.on_pan_release()
+            return True
+        self.pan_started = False
+        if self.mirrored_ui and direction in ("west", "east"):
+            direction = "east" if direction == "west" else "west"
+        if direction not in ("west", "east"):
+            return False
+        if self.settings.is_true("page_turns_disable_swipe"):
+            return False
+        delta = 1 if direction == "west" else -1
+        if self.inverse_reading_order:
+            delta = -delta
+        self.doc.current_page += delta
+        return True
+
+    def on_pan(self, direction: str, relative_y: int) -> None:
+        if direction not in ("north", "south") and not self.pan_started:
+            return
+        if not self.scroll_mode:
+            return  # Page mode ignores vertical pans.
+        self.pan_started = True
+        if relative_y:
+            self.pan_has_scrolled = True
+            self.scroll_offset -= relative_y
+
+    def on_pan_release(self) -> None:
+        self.pan_started = False
+        self.pan_has_scrolled = False
 
 
 class MockHighlight:
@@ -165,9 +206,11 @@ class MockHighlight:
             return False
         default_action = settings.read_setting("default_highlight_action", "ask")
         action_on_single = settings.is_true("highlight_action_on_single_word")
-        if self.is_word_selection and not action_on_single:
-            self.actions_called.append("lookupDictWord")
-            return True
+        if self.is_word_selection:
+            if not action_on_single:
+                self.actions_called.append("lookupDictWord")
+                return True
+            self.is_word_selection = False
         if default_action in ("ask", "nothing"):
             self.actions_called.append("onShowHighlightMenu")
         elif default_action in ("highlight", "select"):
@@ -197,15 +240,16 @@ class OverlayHarness:
         corner: str = "top_right",
         mirrored_ui: bool = False,
         inverse_reading_order: bool = False,
+        scroll_mode: bool = False,
     ):
         self.doc = doc
         self.highlight = highlight
         self.settings = settings
         self.mode = normalize_mode(mode)
         self.corner = normalize_corner(corner)
-        self.mirrored_ui = mirrored_ui
-        self.inverse_reading_order = inverse_reading_order
+        self.pager = MockPager(doc, settings, mirrored_ui, inverse_reading_order, scroll_mode)
         self.open = True
+        self.notifications: List[str] = []
         self.anchor: Optional[Dict[str, Any]] = None
         self.drag_active = False
         self.badge_touch = False
@@ -251,24 +295,6 @@ class OverlayHarness:
             return
         self._merge_and_finish(word, x, y)
 
-    def double_tap(self, x: int, y: int) -> None:
-        pos = {"x": x, "y": y}
-        if is_point_in_rect(pos, self.badge_rect, pad=10):
-            self.close(False)
-            return
-        if self.mode != "two_tap":
-            return
-        word = self.doc.get_word(self.doc.current_page, x, y)
-        if not word:
-            return
-        if self.anchor:
-            self._merge_and_finish(word, x, y)
-        else:
-            self.highlight.hold_pos = {"page": self.doc.current_page, "x": x, "y": y}
-            self.highlight.selected_text = word
-            self.highlight.is_word_selection = True
-            self.close(True)
-
     def _merge_and_finish(self, end_word: Dict[str, Any], x: int, y: int) -> None:
         assert self.anchor is not None
         if self.doc.is_rolling:
@@ -301,6 +327,11 @@ class OverlayHarness:
                     pts = [self.anchor["pos0"], self.anchor["pos1"], end_word["pos0"], end_word["pos1"]]
                     pts.sort(key=lambda p: (p["page"], p["y"], p["x"]))
                     new_p0, new_p1 = pts[0], pts[-1]
+                    if any(pg in self.doc.pages_without_text for pg in range(new_p0["page"], new_p1["page"] + 1)):
+                        # getExtendedHighlightPage errors on a page with no text boxes:
+                        # keep the anchor, tell the user, stay in selection mode.
+                        self.notifications.append("merge_failed")
+                        return
                     ext = None
                     if new_p0["page"] != new_p1["page"]:
                         ext = {pg: {"pos0": new_p0, "pos1": new_p1} for pg in range(new_p0["page"], new_p1["page"] + 1)}
@@ -320,18 +351,24 @@ class OverlayHarness:
 
     def swipe(self, direction: str, start_pos: Dict[str, int], end_pos: Dict[str, int]) -> None:
         if self.mode == "two_tap":
-            delta = compute_swipe_page_delta(direction, self.mirrored_ui, self.inverse_reading_order)
-            if delta is not None:
-                self.turn_page(delta)
+            page_before = self.doc.current_page
+            if self.pager.on_swipe(direction):
+                delta = self.doc.current_page - page_before
+                if delta:
+                    self.page_turns.append(delta)
+                self._restore_anchor()
             return
         self._finish_drag(end_pos, start_pos)
 
     def multiswipe(self, start_pos: Dict[str, int], end_pos: Dict[str, int]) -> None:
         if self.mode == "drag":
             self._finish_drag(end_pos, start_pos)
+            return
+        self.pager.on_pan_release()
 
-    def pan(self, start_pos: Dict[str, int], cur_pos: Dict[str, int]) -> None:
+    def pan(self, start_pos: Dict[str, int], cur_pos: Dict[str, int], direction: str = "east") -> None:
         if self.mode != "drag":
+            self.pager.on_pan(direction, cur_pos["y"] - start_pos["y"])
             return
         if not self.drag_active:
             if is_point_in_rect(start_pos, self.badge_rect, pad=10):
@@ -350,6 +387,7 @@ class OverlayHarness:
 
     def pan_release(self, end_pos: Dict[str, int]) -> None:
         if self.mode != "drag":
+            self.pager.on_pan_release()
             return
         self._finish_drag(end_pos, None)
 
@@ -379,10 +417,14 @@ class OverlayHarness:
             self.highlight.clear()
 
     def turn_page(self, delta: int) -> None:
+        """Page-turn keys (GotoViewRel)."""
         if self.mode != "two_tap":
             return
         self.doc.current_page += delta
         self.page_turns.append(delta)
+        self._restore_anchor()
+
+    def _restore_anchor(self) -> None:
         self.highlight.temp.clear()
         if self.anchor and not self.doc.is_rolling and self.doc.current_page == self.anchor["pos0"]["page"]:
             self.highlight.temp[self.doc.current_page] = self.anchor["sboxes"]
@@ -397,21 +439,57 @@ class TestQuickSelectLogic(unittest.TestCase):
         self.assertEqual(normalize_corner("center"), "top_right")
         self.assertEqual(normalize_corner("bottom_left"), "bottom_left")
 
-    def test_swipe_deltas_ltr_rtl_and_inverse(self):
+    def _swipe_page_delta(self, direction: str, mirrored: bool, inverse: bool, settings=None) -> int:
+        doc = MockDoc(current_page=5)
+        ov = OverlayHarness(doc, MockHighlight(doc), settings or MockSettings(), mode="two_tap",
+                            mirrored_ui=mirrored, inverse_reading_order=inverse)
+        ov.swipe(direction, {"x": 500, "y": 500}, {"x": 100, "y": 500})
+        self.assertTrue(ov.open)  # Swiping never ends selection mode
+        return doc.current_page - 5
+
+    def test_two_tap_swipes_delegate_to_reader(self):
         # Standard LTR
-        self.assertEqual(compute_swipe_page_delta("west", False, False), 1)
-        self.assertEqual(compute_swipe_page_delta("east", False, False), -1)
-        self.assertIsNone(compute_swipe_page_delta("north", False, False))
-        self.assertIsNone(compute_swipe_page_delta("south", False, False))
+        self.assertEqual(self._swipe_page_delta("west", False, False), 1)
+        self.assertEqual(self._swipe_page_delta("east", False, False), -1)
+        self.assertEqual(self._swipe_page_delta("north", False, False), 0)
+        self.assertEqual(self._swipe_page_delta("south", False, False), 0)
         # Inverse reading order (manga / RTL book in LTR UI)
-        self.assertEqual(compute_swipe_page_delta("west", False, True), -1)
-        self.assertEqual(compute_swipe_page_delta("east", False, True), 1)
+        self.assertEqual(self._swipe_page_delta("west", False, True), -1)
+        self.assertEqual(self._swipe_page_delta("east", False, True), 1)
         # Mirrored RTL UI with standard book
-        self.assertEqual(compute_swipe_page_delta("west", True, False), -1)
-        self.assertEqual(compute_swipe_page_delta("east", True, False), 1)
+        self.assertEqual(self._swipe_page_delta("west", True, False), -1)
+        self.assertEqual(self._swipe_page_delta("east", True, False), 1)
         # Mirrored RTL UI + inverse reading order (double flip restores west->+1)
-        self.assertEqual(compute_swipe_page_delta("west", True, True), 1)
-        self.assertEqual(compute_swipe_page_delta("east", True, True), -1)
+        self.assertEqual(self._swipe_page_delta("west", True, True), 1)
+        self.assertEqual(self._swipe_page_delta("east", True, True), -1)
+        # "Disable swipe page turns" is honoured because the reader handles the swipe
+        no_swipe = MockSettings({"page_turns_disable_swipe": True})
+        self.assertEqual(self._swipe_page_delta("west", False, False, no_swipe), 0)
+
+    def test_two_tap_vertical_pan_scrolls_only_in_scroll_mode(self):
+        for scroll_mode, expect_scrolled in ((True, True), (False, False)):
+            doc = MockDoc(is_rolling=True, words_by_coord={
+                (1, 100, 200): {"text": "Alpha", "pos0": (1, 10), "pos1": (1, 15), "sboxes": [{"x": 100, "y": 200}]},
+            })
+            ov = OverlayHarness(doc, MockHighlight(doc), MockSettings(), mode="two_tap", scroll_mode=scroll_mode)
+            ov.tap(100, 200)  # Tap 1
+            ov.pan({"x": 500, "y": 900}, {"x": 500, "y": 300}, direction="north")
+            self.assertEqual(ov.pager.scroll_offset != 0, expect_scrolled)
+            ov.pan_release({"x": 500, "y": 300})
+            self.assertFalse(ov.pager.pan_started)
+            # Still waiting for tap 2, anchor kept
+            self.assertTrue(ov.open)
+            self.assertIsNotNone(ov.anchor)
+
+    def test_two_tap_pan_ending_as_multiswipe_settles_scroll(self):
+        doc = MockDoc(is_rolling=True)
+        ov = OverlayHarness(doc, MockHighlight(doc), MockSettings(), mode="two_tap", scroll_mode=True)
+        ov.pan({"x": 500, "y": 900}, {"x": 500, "y": 600}, direction="north")
+        self.assertTrue(ov.pager.pan_started)
+        ov.multiswipe({"x": 500, "y": 900}, {"x": 800, "y": 600})
+        self.assertFalse(ov.pager.pan_started)
+        self.assertFalse(ov.pager.pan_has_scrolled)
+        self.assertTrue(ov.open)
 
     def test_badge_positions_and_footer_clearance(self):
         self.assertEqual(compute_badge_position("top_left", 1000, 1400, 120, 40, 15, 36), (15, 15))
@@ -449,7 +527,8 @@ class TestQuickSelectLogic(unittest.TestCase):
         self.assertEqual(hl.selected_text["pos1"], (1, 55))
         self.assertEqual(hl.actions_called, ["onShowHighlightMenu"])
 
-    def test_two_tap_same_word_and_double_tap_dictionary(self):
+    def test_two_tap_same_word_dictionary(self):
+        # A quick double tap arrives as two taps (double_tap is disabled while the overlay is shown).
         doc = MockDoc(is_rolling=True, words_by_coord={
             (1, 100, 200): {"text": "Ephemeral", "pos0": (1, 10), "pos1": (1, 19), "sboxes": [{"x": 100, "y": 200}]},
         })
@@ -463,13 +542,37 @@ class TestQuickSelectLogic(unittest.TestCase):
         self.assertTrue(hl.is_word_selection)
         self.assertEqual(hl.actions_called, ["lookupDictWord"])
 
-        # Double-tap fallback also completes single word immediately
-        hl2 = MockHighlight(doc)
-        ov2 = OverlayHarness(doc, hl2, settings, mode="two_tap")
-        ov2.double_tap(100, 200)
-        self.assertFalse(ov2.open)
-        self.assertTrue(hl2.is_word_selection)
-        self.assertEqual(hl2.actions_called, ["lookupDictWord"])
+    def test_single_word_with_highlight_action_clears_word_flag(self):
+        # Mirrors ReaderHighlight:onHoldRelease, which drops is_word_selection before
+        # running default_highlight_action on a single word.
+        doc = MockDoc(is_rolling=True, words_by_coord={
+            (1, 100, 200): {"text": "Ephemeral", "pos0": (1, 10), "pos1": (1, 19), "sboxes": [{"x": 100, "y": 200}]},
+        })
+        hl = MockHighlight(doc)
+        settings = MockSettings({"default_highlight_action": "ask", "highlight_action_on_single_word": True})
+        ov = OverlayHarness(doc, hl, settings, mode="two_tap")
+        ov.tap(100, 200)
+        ov.tap(100, 200)
+        self.assertFalse(ov.open)
+        self.assertFalse(hl.is_word_selection)
+        self.assertEqual(hl.actions_called, ["onShowHighlightMenu"])
+
+    def test_two_tap_pdf_across_page_without_text_notifies_and_keeps_anchor(self):
+        doc = MockDoc(is_rolling=False, text_wrap=1, pages_without_text={2}, words_by_coord={
+            (1, 100, 200): {"text": "Start", "pos0": {"page": 1, "x": 100, "y": 200}, "pos1": {"page": 1, "x": 140, "y": 200}, "sboxes": [{"x": 100, "y": 200}]},
+            (3, 120, 150): {"text": "End", "pos0": {"page": 3, "x": 120, "y": 150}, "pos1": {"page": 3, "x": 160, "y": 150}, "sboxes": [{"x": 120, "y": 150}]},
+        })
+        hl = MockHighlight(doc)
+        ov = OverlayHarness(doc, hl, MockSettings(), mode="two_tap")
+        ov.tap(100, 200)
+        ov.turn_page(1)
+        ov.turn_page(1)
+        ov.tap(120, 150)
+        self.assertTrue(ov.open)  # Still waiting for a usable tap 2
+        self.assertIsNotNone(ov.anchor)
+        self.assertEqual(ov.notifications, ["merge_failed"])
+        self.assertEqual(doc.text_wrap, 1)  # Reflow restored even on failure
+        self.assertEqual(hl.actions_called, [])
 
     def test_two_tap_multipage_pdf_and_reflow_restore(self):
         doc = MockDoc(is_rolling=False, text_wrap=1, words_by_coord={
@@ -595,6 +698,13 @@ class TestQuickSelectLogic(unittest.TestCase):
             "function CreDocument:compareXPointers(",
         ):
             self.assertIn(method, cre_text, f"Expected CreDocument API missing: {method}")
+
+        # Two-tap mode hands swipes and pans to the reader's own handlers.
+        for module_file, cls in (("readerrolling.lua", "ReaderRolling"), ("readerpaging.lua", "ReaderPaging")):
+            module_text = (KOREADER_FRONTEND / "apps/reader/modules" / module_file).read_text(encoding="utf-8")
+            for method in ("onSwipe(_, ges)", "onPan(_, ges)", "onPanRelease(_, ges)"):
+                self.assertIn(f"function {cls}:{method}", module_text,
+                              f"Expected {cls} API missing: {method}")
 
         kopt_text = (KOREADER_FRONTEND / "document/koptinterface.lua").read_text(encoding="utf-8")
         for method in (

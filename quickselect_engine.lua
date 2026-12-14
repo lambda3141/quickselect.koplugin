@@ -1,4 +1,3 @@
-local BD = require("ui/bidi")
 local Geom = require("ui/geometry")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
@@ -45,24 +44,6 @@ function Engine.normalizeCorner(corner)
         return corner
     end
     return Engine.DEFAULT_CORNER
-end
-
---- Compute relative page turn delta (+1 or -1) for a horizontal swipe,
---- matching KOReader's ReaderRolling:onSwipe and ReaderPaging:onSwipe logic.
-function Engine.computeSwipePageDelta(direction, mirrored_ui, inverse_reading_order)
-    if direction ~= "west" and direction ~= "east" then
-        return nil
-    end
-    local effective_dir = direction
-    if mirrored_ui then
-        effective_dir = (direction == "west") and "east" or "west"
-    end
-    if effective_dir == "west" then
-        return inverse_reading_order and -1 or 1
-    elseif effective_dir == "east" then
-        return inverse_reading_order and 1 or -1
-    end
-    return nil
 end
 
 --- Compute corner badge top-left coordinates within screen bounds,
@@ -470,12 +451,17 @@ function Engine.completeSelection(highlight, settings)
         action_on_single = settings:isTrue("highlight_action_on_single_word")
     end
 
-    if highlight.is_word_selection and not action_on_single then
-        if not highlight.selected_text.sboxes then
-            highlight.selected_text.sboxes = {}
+    if highlight.is_word_selection then
+        if not action_on_single then
+            if not highlight.selected_text.sboxes then
+                highlight.selected_text.sboxes = {}
+            end
+            highlight:lookupDictWord()
+            return true
         end
-        highlight:lookupDictWord()
-        return true
+        -- Like ReaderHighlight:onHoldRelease: a single word that uses the highlight
+        -- action is handled as a regular (multi-word) selection from here on.
+        highlight.is_word_selection = false
     end
 
     if default_action == "ask" or default_action == "nothing" then
@@ -499,10 +485,6 @@ function Engine.completeSelection(highlight, settings)
         highlight:onShowHighlightMenu()
     end
     return true
-end
-
-function Engine.flipDirectionIfMirrored(direction)
-    return BD.flipDirectionIfMirroredUILayout(direction)
 end
 
 return Engine
