@@ -191,7 +191,7 @@ class MockHighlight:
                 "sboxes": [{"x": pos["x"], "y": pos["y"], "w": 50, "h": 20}],
             }
 
-    def complete(self, settings: MockSettings) -> bool:
+    def complete(self, settings: MockSettings, auto_highlight: bool = False) -> bool:
         self.reset_hold_timer(True)
         if not self.selected_text:
             self.clear()
@@ -204,6 +204,11 @@ class MockHighlight:
         if not has_content:
             self.clear()
             return False
+        if auto_highlight:
+            self.is_word_selection = False
+            self.actions_called.extend(["saveHighlight(true)", "clear"])
+            self.clear()
+            return True
         default_action = settings.read_setting("default_highlight_action", "ask")
         action_on_single = settings.is_true("highlight_action_on_single_word")
         if self.is_word_selection:
@@ -241,19 +246,29 @@ class OverlayHarness:
         mirrored_ui: bool = False,
         inverse_reading_order: bool = False,
         scroll_mode: bool = False,
+        auto_highlight: bool = False,
+        has_keys: bool = False,
+        plugins: Optional[List[Any]] = None,
     ):
         self.doc = doc
         self.highlight = highlight
         self.settings = settings
         self.mode = normalize_mode(mode)
         self.corner = normalize_corner(corner)
+        self.auto_highlight = bool(auto_highlight)
+        self.has_keys = has_keys
+        self.plugins = list(plugins or [])
+        self.mirrored_ui = mirrored_ui
         self.pager = MockPager(doc, settings, mirrored_ui, inverse_reading_order, scroll_mode)
         self.open = True
         self.notifications: List[str] = []
         self.anchor: Optional[Dict[str, Any]] = None
         self.drag_active = False
         self.badge_touch = False
+        self._forwarding_key = False
         self.page_turns: List[int] = []
+        self.vertical_steps: List[int] = []
+        self.eink_flushed = False
         bx, by = compute_badge_position(self.corner, 1072, 1448, 120, 40, margin=15, footer_h=30)
         self.badge_rect = {"x": bx, "y": by, "w": 120, "h": 40}
 
@@ -270,7 +285,9 @@ class OverlayHarness:
         self.drag_active = False
         self.badge_touch = False
         if should_complete:
-            self.highlight.complete(self.settings)
+            if not self.auto_highlight and self.highlight.selected_text:
+                self.eink_flushed = True
+            self.highlight.complete(self.settings, self.auto_highlight)
         else:
             self.highlight.clear()
 
@@ -416,13 +433,88 @@ class OverlayHarness:
         else:
             self.highlight.clear()
 
+    def can_turn_page(self) -> bool:
+        return self.mode == "two_tap" or not self.drag_active
+
     def turn_page(self, delta: int) -> None:
-        """Page-turn keys (GotoViewRel)."""
-        if self.mode != "two_tap":
+        """Page-turn keys / GotoViewRel."""
+        if not self.can_turn_page():
             return
         self.doc.current_page += delta
         self.page_turns.append(delta)
         self._restore_anchor()
+
+    def vertical_step(self, delta: int) -> None:
+        """Up/Down keys -> Panning (rolling) or GotoPosRel (paging)."""
+        if not self.can_turn_page():
+            return
+        self.vertical_steps.append(delta)
+        if self.pager.scroll_mode:
+            self.pager.scroll_offset += delta * 100
+        else:
+            self.doc.current_page += delta
+            self.page_turns.append(delta)
+        self._restore_anchor()
+
+    def send_event(self, event_name: str, arg: Any = None) -> bool:
+        """Mirror UIManager:sendEvent targeting the topmost overlay."""
+        if not self.open:
+            return False
+        if event_name == "GotoViewRel":
+            self.turn_page(arg)
+            return True
+        if event_name == "GotoPosRel":
+            if self.can_turn_page():
+                self.vertical_step(arg)
+            return True
+        if event_name == "Panning":
+            if self.can_turn_page() and isinstance(arg, (list, tuple)) and len(arg) >= 2:
+                self.vertical_step(arg[1])
+            return True
+        if event_name in ("QuickSelectStart", "Back"):
+            self.close(False)
+            return True
+        if event_name in ("KeyPress", "KeyRepeat"):
+            return self.key_event(arg, event_name)
+        # All other events (e.g. ShowToc, ShowMenu) are blocked while overlay is active.
+        return False
+
+    def key_event(self, key_name: str, event_name: str = "KeyPress") -> bool:
+        """Mirror QuickSelectOverlay:onKeyPress / onKeyRepeat."""
+        if key_name == "Back":
+            self.close(False)
+            return True
+        next_key, prev_key = ("Left", "Right") if self.mirrored_ui else ("Right", "Left")
+        if key_name in ("RPgFwd", "LPgFwd", next_key, " "):
+            self.turn_page(1)
+            return True
+        if key_name in ("RPgBack", "LPgBack", prev_key):
+            self.turn_page(-1)
+            return True
+        if key_name == "Down":
+            self.vertical_step(1)
+            return True
+        if key_name == "Up":
+            self.vertical_step(-1)
+            return True
+
+        blocked = {"Menu", "Home", "AA", "Press", "F5", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+        if self._forwarding_key or self.drag_active or key_name in blocked:
+            return False
+
+        self._forwarding_key = True
+        handled = False
+        try:
+            for plugin in self.plugins:
+                if plugin(event_name, key_name, self):
+                    handled = True
+                    break
+        finally:
+            self._forwarding_key = False
+
+        if handled and self.open:
+            self._restore_anchor()
+        return handled
 
     def _restore_anchor(self) -> None:
         self.highlight.temp.clear()
@@ -680,6 +772,7 @@ class TestQuickSelectLogic(unittest.TestCase):
             "function ReaderHighlight:_resetHoldTimer(",
             "function ReaderHighlight:onShowHighlightMenu(",
             "function ReaderHighlight:showHighlightPrompt(",
+            "function ReaderHighlight:saveHighlight(",
             "function ReaderHighlight:lookupDictWord(",
             "function ReaderHighlight:lookupDict(",
             "function ReaderHighlight:lookupWikipedia(",
@@ -720,6 +813,179 @@ class TestQuickSelectLogic(unittest.TestCase):
             src = lua_file.read_text(encoding="utf-8")
             self.assertNotRegex(src, r"\\u\{", f"LuaJIT-incompatible \\u escape in {lua_file.name}")
 
+    def test_bluetooth_configurator_and_kobo_bt_plugins_turn_page_and_preserve_anchor(self):
+        """Bluetooth plugins mapping custom key names to GotoViewRel work in two-tap mode."""
+        doc = MockDoc(is_rolling=False, words_by_coord={
+            (1, 100, 200): {"text": "First", "pos0": {"page": 1, "x": 100, "y": 200}, "pos1": {"page": 1, "x": 140, "y": 200}, "sboxes": [{"x": 100, "y": 200}]},
+            (2, 120, 150): {"text": "Second", "pos0": {"page": 2, "x": 120, "y": 150}, "pos1": {"page": 2, "x": 170, "y": 150}, "sboxes": [{"x": 120, "y": 150}]},
+        })
+        hl = MockHighlight(doc)
+        dispatched_blocked: List[str] = []
+
+        def bluetooth_configurator(ev_name, key_name, overlay):
+            # Mirrors titandrive/bluetoothconfigurator.koplugin: BTurner_N -> Dispatcher -> UIManager:sendEvent
+            if key_name == "BTurner_1":
+                overlay.send_event("GotoViewRel", 1)
+                return True
+            if key_name == "BTurner_2":
+                overlay.send_event("GotoViewRel", -1)
+                return True
+            if key_name == "BTurner_3":
+                # Disruptive action (ShowToc) is dropped at the overlay
+                if not overlay.send_event("ShowToc"):
+                    dispatched_blocked.append("ShowToc")
+                return True
+            if key_name == "BTurner_4":
+                overlay.send_event("QuickSelectStart")
+                return True
+            return False
+
+        def kobo_bluetooth(ev_name, key_name, overlay):
+            if key_name == "BTRight":
+                overlay.send_event("GotoViewRel", 1)
+                return True
+            return False
+
+        ov = OverlayHarness(
+            doc, hl, MockSettings({"default_highlight_action": "ask"}),
+            mode="two_tap", has_keys=False, plugins=[bluetooth_configurator, kobo_bluetooth],
+        )
+
+        ov.tap(100, 200)  # Tap 1 on page 1
+        self.assertTrue(ov.key_event("BTurner_1"))
+        self.assertEqual(doc.current_page, 2)
+        self.assertTrue(ov.open)
+
+        # Back to page 1 via KeyRepeat restores tap-1 anchor
+        self.assertTrue(ov.key_event("BTurner_2", "KeyRepeat"))
+        self.assertEqual(doc.current_page, 1)
+        self.assertIn(1, hl.temp)
+
+        # Disruptive BT action does not close overlay or escape sandbox
+        self.assertTrue(ov.key_event("BTurner_3"))
+        self.assertEqual(dispatched_blocked, ["ShowToc"])
+        self.assertTrue(ov.open)
+
+        # Kobo BTRight turns to page 2, then tap 2 finishes selection
+        self.assertTrue(ov.key_event("BTRight"))
+        self.assertEqual(doc.current_page, 2)
+        ov.tap(120, 150)
+        self.assertFalse(ov.open)
+        self.assertEqual(hl.actions_called, ["onShowHighlightMenu"])
+
+    def test_standard_hid_keys_and_direct_events_work_even_when_device_has_no_keys(self):
+        """Touch-only devices (has_keys=False) still respond to HID keys and direct GotoViewRel."""
+        doc = MockDoc(is_rolling=True, current_page=3)
+        hl = MockHighlight(doc)
+        ov = OverlayHarness(doc, hl, MockSettings(), mode="two_tap", has_keys=False)
+
+        self.assertTrue(ov.key_event("LPgFwd"))
+        self.assertEqual(doc.current_page, 4)
+        self.assertTrue(ov.key_event(" "))
+        self.assertEqual(doc.current_page, 5)
+        self.assertTrue(ov.key_event("Down"))
+        self.assertEqual(doc.current_page, 6)
+        self.assertTrue(ov.key_event("Up"))
+        self.assertEqual(doc.current_page, 5)
+        # Direct network/Kindle plugin event
+        self.assertTrue(ov.send_event("GotoViewRel", -1))
+        self.assertEqual(doc.current_page, 4)
+        # Built-in UI keys are blocked from forwarding
+        self.assertFalse(ov.key_event("Menu"))
+        self.assertFalse(ov.key_event("Home"))
+        self.assertTrue(ov.open)
+        # Direct Back or QuickSelectStart cancels cleanly
+        self.assertTrue(ov.send_event("QuickSelectStart"))
+        self.assertFalse(ov.open)
+
+    def test_drag_mode_allows_page_turn_before_drag_and_blocks_during_drag(self):
+        doc = MockDoc(is_rolling=True, current_page=1)
+        hl = MockHighlight(doc)
+
+        def bt_plugin(ev_name, key_name, overlay):
+            if key_name == "BTurner_1":
+                overlay.send_event("GotoViewRel", 1)
+                return True
+            return False
+
+        ov = OverlayHarness(doc, hl, MockSettings(), mode="drag", plugins=[bt_plugin])
+        # Before dragging, BT page turner and standard keys turn pages
+        self.assertTrue(ov.key_event("BTurner_1"))
+        self.assertEqual(doc.current_page, 2)
+        self.assertTrue(ov.key_event("LPgFwd"))
+        self.assertEqual(doc.current_page, 3)
+
+        # Once a drag starts, page turns are ignored
+        ov.pan({"x": 100, "y": 300}, {"x": 220, "y": 300})
+        self.assertTrue(ov.drag_active)
+        self.assertFalse(ov.key_event("BTurner_1"))
+        ov.key_event("LPgFwd")
+        ov.send_event("GotoViewRel", 1)
+        self.assertEqual(doc.current_page, 3)
+
+        ov.pan_release({"x": 300, "y": 300})
+        self.assertFalse(ov.open)
+
+    def test_recursive_plugin_key_forwarding_cannot_loop(self):
+        doc = MockDoc(is_rolling=True, current_page=1)
+        hl = MockHighlight(doc)
+        calls = 0
+
+        def looping_plugin(ev_name, key_name, overlay):
+            nonlocal calls
+            calls += 1
+            overlay.send_event("KeyPress", "UnknownCustomKey")
+            return True
+
+        ov = OverlayHarness(doc, hl, MockSettings(), mode="two_tap", plugins=[looping_plugin])
+        self.assertTrue(ov.key_event("UnknownCustomKey"))
+        self.assertEqual(calls, 1)
+
+    def test_auto_highlight_saves_directly_without_touching_koreader_settings(self):
+        doc = MockDoc(is_rolling=True, words_by_coord={
+            (1, 100, 200): {"text": "Alpha", "pos0": (1, 10), "pos1": (1, 15), "sboxes": [{"x": 100, "y": 200}]},
+            (1, 300, 400): {"text": "Omega", "pos0": (1, 50), "pos1": (1, 55), "sboxes": [{"x": 300, "y": 400}]},
+        })
+        settings = MockSettings({
+            "default_highlight_action": "ask",
+            "highlight_action_on_single_word": False,
+        })
+
+        # Multi-word selection with auto_highlight=True saves directly & skips pre-dialog e-ink flush
+        hl_multi = MockHighlight(doc)
+        ov_multi = OverlayHarness(doc, hl_multi, settings, mode="two_tap", auto_highlight=True)
+        ov_multi.tap(100, 200)
+        ov_multi.tap(300, 400)
+        self.assertFalse(ov_multi.open)
+        self.assertFalse(ov_multi.eink_flushed)
+        self.assertEqual(hl_multi.actions_called, ["saveHighlight(true)", "clear"])
+
+        # Single-word selection with auto_highlight=True also saves directly (bypasses dictionary)
+        hl_single = MockHighlight(doc)
+        ov_single = OverlayHarness(doc, hl_single, settings, mode="two_tap", auto_highlight=True)
+        ov_single.tap(100, 200)
+        ov_single.tap(100, 200)
+        self.assertFalse(ov_single.open)
+        self.assertFalse(hl_single.is_word_selection)
+        self.assertEqual(hl_single.actions_called, ["saveHighlight(true)", "clear"])
+
+        # Drag mode with auto_highlight=True also saves directly
+        hl_drag = MockHighlight(doc)
+        ov_drag = OverlayHarness(doc, hl_drag, settings, mode="drag", auto_highlight=True)
+        ov_drag.swipe("east", {"x": 100, "y": 300}, {"x": 450, "y": 300})
+        self.assertFalse(ov_drag.open)
+        self.assertEqual(hl_drag.actions_called, ["saveHighlight(true)", "clear"])
+
+        # Global KOReader settings untouched; turning auto_highlight off restores normal popup/dictionary
+        self.assertEqual(settings.read_setting("default_highlight_action"), "ask")
+        self.assertFalse(settings.is_true("highlight_action_on_single_word"))
+        hl_normal = MockHighlight(doc)
+        ov_normal = OverlayHarness(doc, hl_normal, settings, mode="two_tap", auto_highlight=False)
+        ov_normal.tap(100, 200)
+        ov_normal.tap(300, 400)
+        self.assertTrue(ov_normal.eink_flushed)
+        self.assertEqual(hl_normal.actions_called, ["onShowHighlightMenu"])
+
     def test_eink_flush_precedes_complete_selection(self):
         """Verify overlay flushes selection to e-ink EPDC before opening highlight dialog."""
         overlay_src = (ROOT / "quickselect_overlay.lua").read_text(encoding="utf-8")
@@ -727,7 +993,7 @@ class TestQuickSelectLogic(unittest.TestCase):
         repaint_idx = overlay_src.index("UIManager:forceRePaint()")
         vsync_idx = overlay_src.index("UIManager:waitForVSync()")
         yield_idx = overlay_src.index("UIManager:yieldToEPDC()")
-        complete_idx = overlay_src.index("Engine.completeSelection(highlight, G_reader_settings)")
+        complete_idx = overlay_src.index("Engine.completeSelection(highlight, G_reader_settings, self.auto_highlight)")
         self.assertLess(close_idx, repaint_idx)
         self.assertLess(repaint_idx, vsync_idx)
         self.assertLess(vsync_idx, yield_idx)

@@ -41,6 +41,7 @@ function QuickSelect:loadSettings()
     self.settings = LuaSettings:open(self.settings_file)
     self.mode = Engine.normalizeMode(self.settings:readSetting("mode", Engine.DEFAULT_MODE))
     self.badge_corner = Engine.normalizeCorner(self.settings:readSetting("badge_corner", Engine.DEFAULT_CORNER))
+    self.auto_highlight = self.settings:isTrue("auto_highlight")
 end
 
 function QuickSelect:saveSettings()
@@ -49,6 +50,7 @@ function QuickSelect:saveSettings()
     end
     self.settings:saveSetting("mode", self.mode)
     self.settings:saveSetting("badge_corner", self.badge_corner)
+    self.settings:saveSetting("auto_highlight", self.auto_highlight)
     self.settings:flush()
 end
 
@@ -72,6 +74,15 @@ function QuickSelect:setBadgeCorner(corner)
         return
     end
     self.badge_corner = normalized
+    self:saveSettings()
+end
+
+function QuickSelect:setAutoHighlight(enabled)
+    local value = enabled == true
+    if self.auto_highlight == value then
+        return
+    end
+    self.auto_highlight = value
     self:saveSettings()
 end
 
@@ -116,6 +127,7 @@ function QuickSelect:onQuickSelectStart()
         view = self.view,
         mode = self.mode,
         badge_corner = self.badge_corner,
+        auto_highlight = self.auto_highlight,
         on_close_callback = function(closed_overlay)
             if self.overlay == closed_overlay then
                 self.overlay = nil
@@ -193,6 +205,16 @@ function QuickSelect:addToMainMenu(menu_items)
             {
                 text = _("Badge corner"),
                 sub_item_table = corner_items,
+            },
+            {
+                text = _("Highlight immediately"),
+                checked_func = function()
+                    return self.auto_highlight
+                end,
+                callback = function()
+                    self:setAutoHighlight(not self.auto_highlight)
+                end,
+                help_text = _("Save a highlight immediately after Quick Select finishes instead of opening the highlight menu. Normal long-press selection is unchanged."),
             },
         },
     }

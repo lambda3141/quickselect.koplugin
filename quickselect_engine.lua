@@ -429,10 +429,13 @@ function Engine.updateDrag(highlight, screen_pos, settings)
     return ok
 end
 
---- Dispatch KOReader's configured highlight completion action once selection ends.
---- Respects default_highlight_action and highlight_action_on_single_word, with safe
---- handling for "nothing" (falls back to popup menu) and "select" (highlights immediately).
-function Engine.completeSelection(highlight, settings)
+--- Dispatch completion once selection ends.
+--- When auto_highlight is true, saves the highlight immediately without opening
+--- the highlight popup or color/style prompt (leaving KOReader's normal long-press
+--- behavior untouched). Otherwise respects default_highlight_action and
+--- highlight_action_on_single_word, with safe handling for "nothing" (falls back
+--- to popup menu) and "select" (prompts/saves highlight immediately).
+function Engine.completeSelection(highlight, settings, auto_highlight)
     if not highlight then
         return false
     end
@@ -442,6 +445,13 @@ function Engine.completeSelection(highlight, settings)
     if not Engine.hasSelectionContent(highlight.selected_text) then
         highlight:clear()
         return false
+    end
+
+    if auto_highlight then
+        highlight.is_word_selection = false
+        highlight:saveHighlight(true)
+        highlight:clear()
+        return true
     end
 
     local default_action = "ask"

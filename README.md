@@ -1,6 +1,6 @@
 # Quick Select (`quickselect.koplugin`)
 
-Version 0.1.2
+Version 0.1.3
 
 Selecting a long paragraph or a passage that crosses a page break in KOReader is clunky. You either have to long-press and drag across sluggish e-ink refreshes, or sit through two separate long-press timers in Select mode.
 
@@ -12,12 +12,12 @@ If you'd rather drag, there's a drag mode in the plugin settings that lets you h
 
 - **Gesture Manager integration:** Registers a **Quick select** (`quick_select`) action via KOReader's `Dispatcher`, so you can bind it to any corner tap, multiswipe, diagonal swipe, or quick menu item. While it is active it captures all touches, so cancel with the badge or the Back key rather than by repeating the gesture.
 - **Two selection modes (either/or setting under Tools → Quick select):**
-  - **Two-tap (default):** Tap the first word to highlight and anchor it, then tap the last word (forward or backward, on the same page or across pages for both EPUB and PDF). Tapping the same word twice (or double-tapping) selects that single word. Between taps, swipes and pans go to KOReader's own reader, so you can turn pages exactly as you normally would (respecting RTL, inverse reading order and "disable swipe page turns"), scroll in EPUB scroll mode or PDF continuous mode, or use the hardware page-turn keys. If the end word can't be reached (for example a PDF page in between has no text layer), a short notice tells you so and your start word is kept.
-  - **Drag:** Touch and drag immediately without holding for 500 ms. Handles `pan`, `pan_release`, `swipe`, `multiswipe`, and `hold` events so fast single-line flicks and slow multi-line drags both finish reliably, while keeping KOReader's built-in EPUB corner auto-scroll.
+  - **Two-tap (default):** Tap the first word to highlight and anchor it, then tap the last word (forward or backward, on the same page or across pages for both EPUB and PDF). Tapping the same word twice (or double-tapping) selects that single word. Between taps, swipes and pans go to KOReader's own reader, so you can turn pages exactly as you normally would (respecting RTL, inverse reading order and "disable swipe page turns"), scroll in EPUB scroll mode or PDF continuous mode, or use hardware page-turn keys, Bluetooth page turners (including remotes mapped via Bluetooth Configurator, Kobo/Kindle Bluetooth plugins, or standard HID apps like Bookmote/Emote), and network page-turner companions. If the end word can't be reached (for example a PDF page in between has no text layer), a short notice tells you so and your start word is kept.
+  - **Drag:** Touch and drag immediately without holding for 500 ms. Handles `pan`, `pan_release`, `swipe`, `multiswipe`, and `hold` events so fast single-line flicks and slow multi-line drags both finish reliably, while keeping KOReader's built-in EPUB corner auto-scroll. Before a drag begins, hardware and Bluetooth page-turn buttons can also turn pages.
 - **One-shot exit:** Automatically exits selection mode and restores normal page-turn touches as soon as a selection finishes.
 - **Configurable corner cancel badge:** Displays a compact status badge (`Tap start ×`, `Tap end ×`, or `Drag text ×`) in your chosen corner (`Top left`, `Top right`, `Bottom left`, or `Bottom right`, defaulting to `Top right`). Automatically avoids the bottom status bar and refreshes only the badge region on e-ink. Tapping the badge (or pressing the Back key) cancels selection mode and clears any partial highlight.
 - **Forgiving empty-space taps:** Tapping blank margins or whitespace keeps selection mode active (preserving your tap-1 anchor if already set) instead of cancelling unexpectedly.
-- **Uses your existing KOReader highlight setting:** On completion, respects `default_highlight_action` and `highlight_action_on_single_word` (opening the highlight popup, dictionary lookup, immediate highlight, note, translate, Wikipedia, or search). If you disabled normal long-presses by setting `Long-press on text` to **Do nothing**, Quick Select still works and opens the standard highlight popup menu.
+- **Optional instant highlighting (or use your existing KOReader highlight setting):** By default, Quick Select respects `default_highlight_action` and `highlight_action_on_single_word` (opening the highlight popup, dictionary lookup, immediate highlight, note, translate, Wikipedia, or search; if `Long-press on text` is set to **Do nothing**, Quick Select opens the standard highlight popup). Enabling **Highlight immediately** under **Tools → Quick select** makes Quick Select save a highlight directly on completion (for both multi-word and single-word selections, with no popup) while leaving KOReader's normal long-press menu unchanged.
 
 ## Supported Devices & Formats
 
@@ -41,6 +41,7 @@ Open the top menu while reading a book and go to **Tools → Quick select**:
 - **Start quick select:** Enter one-shot selection mode directly from the menu.
 - **Selection mode:** Choose `Two-tap` (default) or `Drag`.
 - **Badge corner:** Choose `Top left`, `Top right` (default), `Bottom left`, or `Bottom right`.
+- **Highlight immediately:** Toggle (off by default). When enabled, completing Quick Select immediately saves a highlight without opening the highlight popup or color/style prompt, while normal long-press selection outside Quick Select still behaves as configured in KOReader.
 
 Settings are saved globally in `<KOReader settings dir>/quick_select.lua`.
 

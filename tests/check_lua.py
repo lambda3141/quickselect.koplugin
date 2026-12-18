@@ -339,6 +339,8 @@ def check_contracts(root: Path) -> List[str]:
             "top_right",
             "bottom_left",
             "bottom_right",
+            "auto_highlight",
+            "setAutoHighlight",
         ]
         for snippet in required_main:
             if snippet not in main_text:
@@ -366,6 +368,13 @@ def check_contracts(root: Path) -> List[str]:
             "Device.input.group.PgBack",
             "Device.input.group.Back",
             'Event:new("GotoViewRel"',
+            "onGotoViewRel",
+            "onGotoPosRel",
+            "onPanning",
+            "onQuickSelectStart",
+            "onKeyPress",
+            "onKeyRepeat",
+            "forwardKeyToPlugins",
             "pager:onSwipe(nil, ges)",
             "pager:onPan(nil, ges)",
             "pager:onPanRelease(",
@@ -409,6 +418,7 @@ def check_contracts(root: Path) -> List[str]:
             "lookupDictWord",
             "onShowHighlightMenu",
             "showHighlightPrompt",
+            "saveHighlight(true)",
             '"nothing"',
             '"select"',
             "pcall(",

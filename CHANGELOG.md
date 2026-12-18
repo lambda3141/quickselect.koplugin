@@ -2,6 +2,12 @@
 
 All notable changes to `quickselect.koplugin` are documented in this file.
 
+## [0.1.3] - 2026-12-18
+
+### Added
+- **Bluetooth and remote page turner support while Quick Select is active**: Page-turner buttons now turn pages during two-tap selection (preserving and restoring the tap-1 anchor) and in drag mode before a drag begins. Works with Bluetooth Configurator (Android), Kobo/Kindle Bluetooth plugins, standard Bluetooth HID remotes and companion apps (such as Bookmote and Emote, including on touch-only devices without built-in hardware keys), and direct `GotoViewRel` network remotes. Pressing a remote button bound to Quick Select or Back while active cancels selection cleanly.
+- **Highlight immediately toggle (Tools → Quick select)**: Optional setting (off by default) that saves a highlight immediately when Quick Select completes (for both multi-word and single-word selections, with no popup or color/style prompt), while leaving KOReader's normal long-press text selection menu unchanged.
+
 ## [0.1.2] - 2026-12-14
 
 ### Fixed

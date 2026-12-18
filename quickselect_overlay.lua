@@ -10,6 +10,7 @@ local Notification = require("ui/widget/notification")
 local Size = require("ui/size")
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
+local logger = require("logger")
 local _ = require("gettext")
 
 local Screen = Device.screen
@@ -25,16 +26,31 @@ local QuickSelectOverlay = InputContainer:extend{
     view = nil,
     mode = Engine.DEFAULT_MODE,
     badge_corner = Engine.DEFAULT_CORNER,
+    auto_highlight = false,
     on_close_callback = nil,
+}
+
+-- Built-in reader UI/shortcut keys that should not leak into plugins while
+-- Quick Select is active.
+local BLOCKED_FORWARD_KEYS = {
+    Menu = true,
+    Home = true,
+    AA = true,
+    Press = true,
+    F5 = true,
+    ["0"] = true, ["1"] = true, ["2"] = true, ["3"] = true, ["4"] = true,
+    ["5"] = true, ["6"] = true, ["7"] = true, ["8"] = true, ["9"] = true,
 }
 
 function QuickSelectOverlay:init()
     self.mode = Engine.normalizeMode(self.mode)
     self.badge_corner = Engine.normalizeCorner(self.badge_corner)
+    self.auto_highlight = self.auto_highlight == true
     self.anchor = nil
     self._drag_active = false
     self._badge_touch = false
     self._closing = false
+    self._forwarding_key = false
 
     self.dimen = Geom:new{
         x = 0,
@@ -226,21 +242,24 @@ end
 
 function QuickSelectOverlay:registerKeyEvents()
     self.key_events = {}
-    if not Device:hasKeys() then
-        return
+    -- Register keys unconditionally (even when Device:hasKeys() is false) so
+    -- Bluetooth page turners and keyboards work on touch-only e-readers too.
+    local back_keys = Device.input and Device.input.group and Device.input.group.Back or "Back"
+    local pg_fwd_keys = Device.input and Device.input.group and Device.input.group.PgFwd or { "RPgFwd", "LPgFwd" }
+    local pg_back_keys = Device.input and Device.input.group and Device.input.group.PgBack or { "RPgBack", "LPgBack" }
+    local prev_key, next_key = "Left", "Right"
+    if BD.mirroredUILayout() then
+        next_key, prev_key = prev_key, next_key
     end
-    self.key_events.Cancel = { { Device.input.group.Back } }
 
-    if self.mode == "two_tap" then
-        local prev_key, next_key = "Left", "Right"
-        if BD.mirroredUILayout() then
-            next_key, prev_key = prev_key, next_key
-        end
-        self.key_events.PageForward = { { Device.input.group.PgFwd }, event = "TurnPage", args = 1 }
-        self.key_events.PageBackward = { { Device.input.group.PgBack }, event = "TurnPage", args = -1 }
-        self.key_events.KeyNext = { { next_key }, event = "TurnPage", args = 1 }
-        self.key_events.KeyPrev = { { prev_key }, event = "TurnPage", args = -1 }
-    end
+    self.key_events.Cancel = { { back_keys } }
+    self.key_events.PageForward = { { pg_fwd_keys }, event = "TurnPage", args = 1 }
+    self.key_events.PageBackward = { { pg_back_keys }, event = "TurnPage", args = -1 }
+    self.key_events.KeyNext = { { next_key }, event = "TurnPage", args = 1 }
+    self.key_events.KeyPrev = { { prev_key }, event = "TurnPage", args = -1 }
+    self.key_events.KeySpace = { { " " }, event = "TurnPage", args = 1 }
+    self.key_events.KeyDown = { { "Down" }, event = "VerticalStep", args = 1 }
+    self.key_events.KeyUp = { { "Up" }, event = "VerticalStep", args = -1 }
 end
 
 --- The reader module that turns pages and scrolls: ReaderRolling for
@@ -252,6 +271,15 @@ function QuickSelectOverlay:getPager()
     return self.ui.rolling or self.ui.paging
 end
 
+--- Page turns via keys/remotes are allowed in two-tap mode and in drag mode
+--- before a drag begins (never while a drag selection is actively in progress).
+function QuickSelectOverlay:canTurnPage()
+    if not self.ui then
+        return false
+    end
+    return self.mode == "two_tap" or not self._drag_active
+end
+
 --- Redraw the tap-1 anchor after the view has moved.
 function QuickSelectOverlay:restoreAnchor()
     if self.anchor and self.ui and self.ui.highlight then
@@ -260,12 +288,124 @@ function QuickSelectOverlay:restoreAnchor()
 end
 
 function QuickSelectOverlay:onTurnPage(diff)
-    if self.mode ~= "two_tap" or not self.ui or not diff then
+    if not self:canTurnPage() or not diff then
         return true
     end
     self.ui:handleEvent(Event:new("GotoViewRel", diff))
     self:restoreAnchor()
     return true
+end
+
+function QuickSelectOverlay:onVerticalStep(diff)
+    if not self:canTurnPage() or not diff then
+        return true
+    end
+    if self.ui.rolling then
+        self.ui:handleEvent(Event:new("Panning", { 0, diff }))
+    elseif self.ui.paging then
+        self.ui:handleEvent(Event:new("GotoPosRel", diff))
+    else
+        self.ui:handleEvent(Event:new("GotoViewRel", diff))
+    end
+    self:restoreAnchor()
+    return true
+end
+
+function QuickSelectOverlay:onGotoViewRel(diff)
+    return self:onTurnPage(diff)
+end
+
+function QuickSelectOverlay:onGotoPosRel(diff)
+    if not self:canTurnPage() or not diff then
+        return true
+    end
+    self.ui:handleEvent(Event:new("GotoPosRel", diff))
+    self:restoreAnchor()
+    return true
+end
+
+function QuickSelectOverlay:onPanning(args, key)
+    if not self:canTurnPage() or not args then
+        return true
+    end
+    self.ui:handleEvent(Event:new("Panning", args, key))
+    self:restoreAnchor()
+    return true
+end
+
+function QuickSelectOverlay:onQuickSelectStart()
+    return self:onCancel()
+end
+
+function QuickSelectOverlay:isCoreReaderModule(child)
+    if not self.ui or not child then
+        return true
+    end
+    return child == self.ui.view
+        or child == self.ui.link
+        or child == self.ui.highlight
+        or child == self.ui.menu
+        or child == self.ui.config
+        or child == self.ui.rolling
+        or child == self.ui.paging
+        or child == self.ui.back
+        or child == self.ui.keyselection
+        or child == self.ui.styletweak
+        or child == self.ui.quickselect
+end
+
+--- Forward unmatched hardware/Bluetooth key events to plugin children of ReaderUI
+--- (such as Bluetooth Configurator or Kobo Bluetooth plugins). Because this overlay
+--- remains on top of UIManager's stack, any resulting UIManager:sendEvent call is
+--- filtered by the overlay: page turns (GotoViewRel/GotoPosRel/Panning), Back, and
+--- QuickSelectStart work while menus and disruptive dialogs are blocked.
+function QuickSelectOverlay:forwardKeyToPlugins(event_name, key)
+    if self._forwarding_key or not self.ui or not key or self._drag_active then
+        return false
+    end
+    if key.key and BLOCKED_FORWARD_KEYS[key.key] then
+        return false
+    end
+
+    local ev = Event:new(event_name, key)
+    self._forwarding_key = true
+    local ok, handled = pcall(function()
+        for _, child in ipairs(self.ui) do
+            if type(child) == "table" and child.handleEvent and not self:isCoreReaderModule(child) then
+                if child:handleEvent(ev) then
+                    return true
+                end
+            end
+        end
+        return false
+    end)
+    self._forwarding_key = false
+
+    if not ok then
+        logger.err("QuickSelect: plugin key forwarding failed:", handled)
+        return false
+    end
+    if handled then
+        if not self._closing then
+            self:restoreAnchor()
+        end
+        return true
+    end
+    return false
+end
+
+function QuickSelectOverlay:onKeyPress(key)
+    if InputContainer.onKeyPress(self, key) then
+        return true
+    end
+    return self:forwardKeyToPlugins("KeyPress", key)
+end
+
+function QuickSelectOverlay:onKeyRepeat(key)
+    if InputContainer.onKeyRepeat(self, key) then
+        return true
+    end
+    return self:forwardKeyToPlugins("KeyRepeat", key)
 end
 
 function QuickSelectOverlay:finishAndClose(should_complete)
@@ -286,7 +426,7 @@ function QuickSelectOverlay:finishAndClose(should_complete)
     UIManager:close(self, "ui", close_region)
 
     if should_complete and highlight then
-        if Device:hasEinkScreen() and Engine.hasSelectionContent(highlight.selected_text) then
+        if not self.auto_highlight and Device:hasEinkScreen() and Engine.hasSelectionContent(highlight.selected_text) then
             -- Flush the merged selection highlight and badge removal to the e-ink
             -- controller before opening the highlight popup or action so the EPDC
             -- does not merge or optimize out the selection highlight behind the dialog.
@@ -295,7 +435,7 @@ function QuickSelectOverlay:finishAndClose(should_complete)
             UIManager:waitForVSync()
             UIManager:yieldToEPDC()
         end
-        Engine.completeSelection(highlight, G_reader_settings)
+        Engine.completeSelection(highlight, G_reader_settings, self.auto_highlight)
     elseif highlight then
         highlight:clear()
     end
@@ -305,6 +445,8 @@ function QuickSelectOverlay:onCancel()
     self:finishAndClose(false)
     return true
 end
+
+QuickSelectOverlay.onBack = QuickSelectOverlay.onCancel
 
 function QuickSelectOverlay:onClose()
     self:finishAndClose(false)
