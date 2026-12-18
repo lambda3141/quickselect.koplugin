@@ -1,6 +1,6 @@
 # Quick Select (`quickselect.koplugin`)
 
-Version 0.1.3
+Version 0.1.4
 
 Selecting a long paragraph or a passage that crosses a page break in KOReader is clunky. You either have to long-press and drag across sluggish e-ink refreshes, or sit through two separate long-press timers in Select mode.
 

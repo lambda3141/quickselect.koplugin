@@ -2,7 +2,7 @@
 
 All notable changes to `quickselect.koplugin` are documented in this file.
 
-## [Unreleased]
+## [0.1.4] - 2026-12-18
 
 ### Fixed
 - **Keys no longer leak into KOReader's own reader modules while Quick Select is active**: Unhandled keys are now forwarded only to plugins (such as Bluetooth remote plugins), not to built-in reader modules. Previously keys such as `A`, `S`, `D` or `Shift+PgFwd` on keyboard devices (including Bluetooth keyboards) could change PDF zoom in the middle of a selection.
