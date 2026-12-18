@@ -375,6 +375,8 @@ def check_contracts(root: Path) -> List[str]:
             "onKeyPress",
             "onKeyRepeat",
             "forwardKeyToPlugins",
+            "isForwardablePlugin",
+            "child.path",
             "pager:onSwipe(nil, ges)",
             "pager:onPan(nil, ges)",
             "pager:onPanRelease(",

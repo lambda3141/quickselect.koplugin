@@ -249,6 +249,7 @@ class OverlayHarness:
         auto_highlight: bool = False,
         has_keys: bool = False,
         plugins: Optional[List[Any]] = None,
+        core_modules: Optional[List[Any]] = None,
     ):
         self.doc = doc
         self.highlight = highlight
@@ -257,7 +258,12 @@ class OverlayHarness:
         self.corner = normalize_corner(corner)
         self.auto_highlight = bool(auto_highlight)
         self.has_keys = has_keys
-        self.plugins = list(plugins or [])
+        # Mirrors ReaderUI's children: built-in modules (no `path`) come first,
+        # then plugin instances (PluginLoader sets `path`).
+        self.children: List[Tuple[Any, Optional[str]]] = (
+            [(m, None) for m in (core_modules or [])]
+            + [(p, "/plugins/mock.koplugin") for p in (plugins or [])]
+        )
         self.mirrored_ui = mirrored_ui
         self.pager = MockPager(doc, settings, mirrored_ui, inverse_reading_order, scroll_mode)
         self.open = True
@@ -505,8 +511,11 @@ class OverlayHarness:
         self._forwarding_key = True
         handled = False
         try:
-            for plugin in self.plugins:
-                if plugin(event_name, key_name, self):
+            for child, path in self.children:
+                # isForwardablePlugin: only children with a plugin path get keys
+                if not path:
+                    continue
+                if child(event_name, key_name, self):
                     handled = True
                     break
         finally:
@@ -925,6 +934,41 @@ class TestQuickSelectLogic(unittest.TestCase):
 
         ov.pan_release({"x": 300, "y": 300})
         self.assertFalse(ov.open)
+
+    def test_builtin_reader_modules_never_receive_forwarded_keys(self):
+        """Keys bound by built-in modules (e.g. ReaderZooming's A / Shift+PgFwd on
+        keyboard devices) must not leak through while Quick Select is active."""
+        doc = MockDoc(is_rolling=False, current_page=1)
+        hl = MockHighlight(doc)
+        zoom_calls: List[str] = []
+        plugin_calls: List[str] = []
+
+        def reader_zooming(ev_name, key_name, overlay):
+            if key_name in ("A", "S", "D", "Shift+RPgFwd"):
+                zoom_calls.append(key_name)
+                return True
+            return False
+
+        def bt_plugin(ev_name, key_name, overlay):
+            plugin_calls.append(key_name)
+            return key_name == "A"
+
+        ov = OverlayHarness(
+            doc, hl, MockSettings(), mode="two_tap",
+            core_modules=[reader_zooming], plugins=[bt_plugin],
+        )
+        for key in ("A", "S", "D", "Shift+RPgFwd"):
+            ov.key_event(key)
+        self.assertEqual(zoom_calls, [])
+        self.assertEqual(plugin_calls, ["A", "S", "D", "Shift+RPgFwd"])
+        self.assertTrue(ov.open)
+
+        # With only built-in modules present, unknown keys are simply dropped.
+        ov_core_only = OverlayHarness(
+            doc, hl, MockSettings(), mode="two_tap", core_modules=[reader_zooming],
+        )
+        self.assertFalse(ov_core_only.key_event("A"))
+        self.assertEqual(zoom_calls, [])
 
     def test_recursive_plugin_key_forwarding_cannot_loop(self):
         doc = MockDoc(is_rolling=True, current_page=1)

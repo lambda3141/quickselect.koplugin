@@ -337,28 +337,31 @@ function QuickSelectOverlay:onQuickSelectStart()
     return self:onCancel()
 end
 
-function QuickSelectOverlay:isCoreReaderModule(child)
-    if not self.ui or not child then
-        return true
+--- Only KOReader plugins receive forwarded keys. PluginLoader sets `path` on
+--- every plugin module (instances inherit it through their metatable), while
+--- ReaderUI's built-in modules have none. Filtering on that keeps every built-in
+--- key binding (zoom, panning, rotation, and any KOReader adds later) blocked
+--- while Quick Select is active, instead of relying on a list of known modules.
+function QuickSelectOverlay:isForwardablePlugin(child)
+    if type(child) ~= "table" or type(child.handleEvent) ~= "function" then
+        return false
     end
-    return child == self.ui.view
-        or child == self.ui.link
-        or child == self.ui.highlight
-        or child == self.ui.menu
-        or child == self.ui.config
-        or child == self.ui.rolling
-        or child == self.ui.paging
-        or child == self.ui.back
-        or child == self.ui.keyselection
-        or child == self.ui.styletweak
-        or child == self.ui.quickselect
+    if type(child.path) ~= "string" or child.path == "" then
+        return false
+    end
+    if self.ui and child == self.ui.quickselect then
+        return false
+    end
+    return true
 end
 
 --- Forward unmatched hardware/Bluetooth key events to plugin children of ReaderUI
---- (such as Bluetooth Configurator or Kobo Bluetooth plugins). Because this overlay
---- remains on top of UIManager's stack, any resulting UIManager:sendEvent call is
---- filtered by the overlay: page turns (GotoViewRel/GotoPosRel/Panning), Back, and
---- QuickSelectStart work while menus and disruptive dialogs are blocked.
+--- (such as Bluetooth Configurator or Kobo Bluetooth plugins). Built-in reader
+--- modules never receive them (see isForwardablePlugin). Because this overlay
+--- remains on top of UIManager's stack, actions a plugin routes through
+--- UIManager:sendEvent (as Dispatcher does) are filtered by the overlay: page turns
+--- (GotoViewRel/GotoPosRel/Panning), Back, and QuickSelectStart work, and other
+--- actions are dropped. A plugin that calls UIManager:show itself is not filtered.
 function QuickSelectOverlay:forwardKeyToPlugins(event_name, key)
     if self._forwarding_key or not self.ui or not key or self._drag_active then
         return false
@@ -370,8 +373,8 @@ function QuickSelectOverlay:forwardKeyToPlugins(event_name, key)
     local ev = Event:new(event_name, key)
     self._forwarding_key = true
     local ok, handled = pcall(function()
-        for _, child in ipairs(self.ui) do
-            if type(child) == "table" and child.handleEvent and not self:isCoreReaderModule(child) then
+        for _i, child in ipairs(self.ui) do
+            if self:isForwardablePlugin(child) then
                 if child:handleEvent(ev) then
                     return true
                 end
