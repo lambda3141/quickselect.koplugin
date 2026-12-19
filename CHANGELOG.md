@@ -2,6 +2,11 @@
 
 All notable changes to `quickselect.koplugin` are documented in this file.
 
+## [0.1.5] - 2026-12-19
+
+### Added
+- **Dispatcher actions for "Highlight immediately"**: Registered `Quick select: toggle highlight immediately` (`quick_select_toggle_auto_highlight`) and `Quick select: set highlight immediately` (`quick_select_set_auto_highlight`, on/off) with KOReader's `Dispatcher` so they appear in Bluetooth Configurator, Gesture Manager, QuickMenu's System actions, and Profiles. Shows an on/off notification when triggered and updates an active Quick Select session live if toggled mid-selection.
+
 ## [0.1.4] - 2026-12-18
 
 ### Fixed
