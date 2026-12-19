@@ -337,6 +337,13 @@ function QuickSelectOverlay:onQuickSelectStart()
     return self:onCancel()
 end
 
+function QuickSelectOverlay:onQuickSelectToggleAutoHighlight(toggle)
+    if self.ui then
+        self.ui:handleEvent(Event:new("QuickSelectToggleAutoHighlight", toggle))
+    end
+    return true
+end
+
 --- Only KOReader plugins receive forwarded keys. PluginLoader sets `path` on
 --- every plugin module (instances inherit it through their metatable), while
 --- ReaderUI's built-in modules have none. Filtering on that keeps every built-in
