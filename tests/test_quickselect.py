@@ -480,6 +480,13 @@ class OverlayHarness:
         if event_name in ("QuickSelectStart", "Back"):
             self.close(False)
             return True
+        if event_name == "QuickSelectToggleAutoHighlight":
+            if isinstance(arg, bool):
+                self.auto_highlight = arg
+            else:
+                self.auto_highlight = not self.auto_highlight
+            self.notifications.append(f"auto_highlight:{self.auto_highlight}")
+            return True
         if event_name in ("KeyPress", "KeyRepeat"):
             return self.key_event(arg, event_name)
         # All other events (e.g. ShowToc, ShowMenu) are blocked while overlay is active.
@@ -1029,6 +1036,54 @@ class TestQuickSelectLogic(unittest.TestCase):
         ov_normal.tap(300, 400)
         self.assertTrue(ov_normal.eink_flushed)
         self.assertEqual(hl_normal.actions_called, ["onShowHighlightMenu"])
+
+    def test_toggle_auto_highlight_dispatcher_action_works_while_overlay_active(self):
+        doc = MockDoc(is_rolling=True, words_by_coord={
+            (1, 100, 200): {"text": "Alpha", "pos0": (1, 10), "pos1": (1, 15), "sboxes": [{"x": 100, "y": 200}]},
+            (1, 300, 400): {"text": "Omega", "pos0": (1, 50), "pos1": (1, 55), "sboxes": [{"x": 300, "y": 400}]},
+        })
+        hl = MockHighlight(doc)
+
+        def bt_plugin(ev_name, key_name, overlay):
+            if key_name == "BTurner_toggle":
+                overlay.send_event("QuickSelectToggleAutoHighlight")
+                return True
+            if key_name == "BTurner_off":
+                overlay.send_event("QuickSelectToggleAutoHighlight", False)
+                return True
+            return False
+
+        ov = OverlayHarness(
+            doc, hl, MockSettings({"default_highlight_action": "ask"}),
+            mode="two_tap", auto_highlight=False, plugins=[bt_plugin],
+        )
+        ov.tap(100, 200)
+        # Toggle on mid-selection via Bluetooth Configurator Dispatcher action
+        self.assertTrue(ov.key_event("BTurner_toggle"))
+        self.assertTrue(ov.auto_highlight)
+        self.assertTrue(ov.open)
+        # Explicit setter (false) switches back off, then toggle switches on again
+        self.assertTrue(ov.key_event("BTurner_off"))
+        self.assertFalse(ov.auto_highlight)
+        self.assertTrue(ov.key_event("BTurner_toggle"))
+        self.assertTrue(ov.auto_highlight)
+        # Completing selection now saves highlight directly
+        ov.tap(300, 400)
+        self.assertFalse(ov.open)
+        self.assertEqual(hl.actions_called, ["saveHighlight(true)", "clear"])
+        self.assertEqual(
+            ov.notifications,
+            ["auto_highlight:True", "auto_highlight:False", "auto_highlight:True"],
+        )
+
+    def test_dispatcher_auto_highlight_registration_and_notification(self):
+        main_src = (ROOT / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('Dispatcher:registerAction("quick_select_toggle_auto_highlight"', main_src)
+        self.assertIn('Dispatcher:registerAction("quick_select_set_auto_highlight"', main_src)
+        self.assertIn('event = "QuickSelectToggleAutoHighlight"', main_src)
+        self.assertIn("args = { true, false }", main_src)
+        self.assertIn("Notification:notify(", main_src)
+        self.assertIn("self.overlay.auto_highlight = value", main_src)
 
     def test_eink_flush_precedes_complete_selection(self):
         """Verify overlay flushes selection to e-ink EPDC before opening highlight dialog."""

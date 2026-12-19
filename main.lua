@@ -2,6 +2,7 @@ local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local LuaSettings = require("luasettings")
+local Notification = require("ui/widget/notification")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
@@ -83,6 +84,9 @@ function QuickSelect:setAutoHighlight(enabled)
         return
     end
     self.auto_highlight = value
+    if self.overlay then
+        self.overlay.auto_highlight = value
+    end
     self:saveSettings()
 end
 
@@ -93,6 +97,39 @@ function QuickSelect:onDispatcherRegisterActions()
         title = _("Quick select"),
         reader = true,
     })
+    Dispatcher:registerAction("quick_select_toggle_auto_highlight", {
+        category = "none",
+        event = "QuickSelectToggleAutoHighlight",
+        title = _("Quick select: toggle highlight immediately"),
+        reader = true,
+    })
+    Dispatcher:registerAction("quick_select_set_auto_highlight", {
+        category = "string",
+        event = "QuickSelectToggleAutoHighlight",
+        title = _("Quick select: set highlight immediately"),
+        args = { true, false },
+        toggle = { _("on"), _("off") },
+        reader = true,
+    })
+end
+
+function QuickSelect:onQuickSelectToggleAutoHighlight(toggle)
+    if not Device:isTouchDevice() then
+        return false
+    end
+    local new_value
+    if type(toggle) == "boolean" then
+        new_value = toggle
+    else
+        new_value = not self.auto_highlight
+    end
+    self:setAutoHighlight(new_value)
+    Notification:notify(
+        self.auto_highlight
+            and _("Quick select highlight immediately: on")
+            or _("Quick select highlight immediately: off")
+    )
+    return true
 end
 
 function QuickSelect:isActive()
